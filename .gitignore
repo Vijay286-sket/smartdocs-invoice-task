@@ -1,0 +1,47 @@
+# Environment files
+.env
+.env.*
+!.env.example
+
+# Python virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Python caches & artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Uploads & local storage
+uploads/
+backend/uploads/
+
+# Node / Frontend
+node_modules/
+frontend/dist/
+frontend/build/
+dist/
+build/
+*.tsbuildinfo
+
+# Logs & OS files
+*.log
+.DS_Store
+Thumbs.db
+.neon
+
+# OCR model weights & caches
+*.onnx
+*.safetensors
+*.pth
+*.pt
+.cache/
+e2e_results/

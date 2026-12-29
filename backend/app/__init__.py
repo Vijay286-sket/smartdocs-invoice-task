@@ -1,0 +1,1 @@
+"""SmartDocs backend application package."""

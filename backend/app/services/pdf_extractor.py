@@ -1,0 +1,219 @@
+"""PDF validation, local storage, and hybrid PyMuPDF + OpenOCRv2 extraction."""
+
+import hashlib
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import pymupdf as fitz
+
+from app.services.ocr_service import (
+    OcrEngineAdapter,
+    extract_text_from_rgb_image,
+    render_pdf_page_to_rgb,
+)
+
+
+class PDFValidationError(ValueError):
+    """Raised when an uploaded file fails basic PDF validation."""
+
+
+@dataclass(frozen=True)
+class PdfExtractionResult:
+    """Result of hybrid text extraction from a PDF."""
+
+    success: bool
+    text: str
+    page_count: int
+    layout_hash: str | None
+    extraction_method: str = "pymupdf"  # "pymupdf" | "openocr" | "hybrid" | "none"
+    pages_native_text: int = 0
+    pages_ocr: int = 0
+    ocr_failures: int = 0
+    ocr_confidence: float | None = None
+    extraction_warnings: list[str] = field(default_factory=list)
+    error_code: str | None = None
+    error_message: str | None = None
+
+
+def validate_and_hash_pdf(content: bytes, filename: str, max_bytes: int) -> str:
+    """Validate PDF extension, size, and magic bytes, then return SHA-256 hex."""
+    if not filename or not filename.lower().endswith(".pdf"):
+        raise PDFValidationError("Only .pdf files are supported.")
+    if not content:
+        raise PDFValidationError("Uploaded file is empty.")
+    if len(content) > max_bytes:
+        raise PDFValidationError(
+            f"Uploaded file exceeds maximum allowed size of {max_bytes // (1024 * 1024)} MB."
+        )
+    if not content.lstrip()[:5].startswith(b"%PDF-"):
+        raise PDFValidationError("File content does not have a valid %PDF- header.")
+
+    return hashlib.sha256(content).hexdigest()
+
+
+def save_upload_file(content: bytes, sha256: str, upload_dir: Path) -> Path:
+    """Persist the raw PDF outside PostgreSQL keyed by its SHA-256 digest."""
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    target = upload_dir / f"{sha256}.pdf"
+    if not target.exists():
+        target.write_bytes(content)
+    return target
+
+
+def _has_usable_native_text(page_text: str, min_chars: int) -> bool:
+    """Determine whether a PDF page has sufficient selectable native text."""
+    stripped = page_text.strip()
+    if len(stripped) < min_chars:
+        return False
+    return any(ch.isalnum() for ch in stripped)
+
+
+def extract_pdf_text(
+    content: bytes,
+    *,
+    ocr_enabled: bool = True,
+    ocr_adapter: OcrEngineAdapter | None = None,
+    min_native_chars: int = 20,
+    ocr_max_pages: int = 20,
+    ocr_dpi: int = 200,
+    ocr_timeout_seconds: float = 30.0,
+) -> PdfExtractionResult:
+    """Extract text page-by-page using PyMuPDF first and OpenOCRv2 as fallback."""
+    try:
+        doc = fitz.open(stream=content, filetype="pdf")
+    except Exception as exc:
+        return PdfExtractionResult(
+            success=False,
+            text="",
+            page_count=0,
+            layout_hash=None,
+            extraction_method="none",
+            error_code="ERR_CORRUPT_FILE",
+            error_message=f"Could not open PDF document: {type(exc).__name__}",
+        )
+
+    try:
+        page_count = len(doc)
+        pages_text: list[str] = []
+        layout_tokens: list[str] = [f"pages:{page_count}"]
+        warnings: list[str] = []
+        ocr_confidences: list[float] = []
+
+        pages_native = 0
+        pages_ocr = 0
+        ocr_failures = 0
+        ocr_elapsed = 0.0
+
+        for idx, page in enumerate(doc):
+            native_text = page.get_text("text") or ""
+            blocks = page.get_text("blocks") or []
+            layout_tokens.append(f"p{idx}:b{len(blocks)}")
+
+            if _has_usable_native_text(native_text, min_native_chars):
+                pages_text.append(native_text.strip())
+                pages_native += 1
+                continue
+
+            if not ocr_enabled:
+                if native_text.strip():
+                    pages_text.append(native_text.strip())
+                    pages_native += 1
+                continue
+
+            if pages_ocr >= ocr_max_pages:
+                warnings.append(
+                    f"Page {idx + 1}: skipped OCR because OCR_MAX_PAGES ({ocr_max_pages}) was reached."
+                )
+                continue
+
+            if ocr_elapsed >= ocr_timeout_seconds:
+                warnings.append(
+                    f"Page {idx + 1}: skipped OCR because OCR timeout ({ocr_timeout_seconds}s) was exceeded."
+                )
+                continue
+
+            t0 = time.monotonic()
+            try:
+                rgb = render_pdf_page_to_rgb(page, dpi=ocr_dpi)
+                ocr_res = extract_text_from_rgb_image(rgb, adapter=ocr_adapter)
+            except Exception as exc:
+                ocr_failures += 1
+                warnings.append(
+                    f"Page {idx + 1}: OCR rendering/execution error ({type(exc).__name__})."
+                )
+                ocr_elapsed += time.monotonic() - t0
+                continue
+
+            ocr_elapsed += time.monotonic() - t0
+            pages_ocr += 1
+
+            if not ocr_res.success:
+                ocr_failures += 1
+                warnings.append(
+                    f"Page {idx + 1}: {ocr_res.error_message or 'OCR failed.'}"
+                )
+                continue
+
+            if ocr_res.confidence is not None:
+                ocr_confidences.append(ocr_res.confidence)
+
+            if ocr_res.text:
+                pages_text.append(ocr_res.text)
+            else:
+                warnings.append(f"Page {idx + 1}: OpenOCRv2 returned no text.")
+
+        full_text = "\n".join(t for t in pages_text if t).strip()
+        layout_hash = hashlib.sha256("|".join(layout_tokens).encode("utf-8")).hexdigest()
+
+        if pages_native > 0 and pages_ocr > 0:
+            method = "hybrid"
+        elif pages_ocr > 0:
+            method = "openocr"
+        elif pages_native > 0:
+            method = "pymupdf"
+        else:
+            method = "none"
+
+        mean_conf = (
+            round(sum(ocr_confidences) / len(ocr_confidences), 4)
+            if ocr_confidences
+            else None
+        )
+
+        if not full_text:
+            error_code = "OCR_EXTRACTION_FAILED" if ocr_failures > 0 else "SCANNED_OR_EMPTY_PDF"
+            error_message = (
+                warnings[0]
+                if warnings
+                else "PDF contains no extractable text after native and OCR inspection."
+            )
+            return PdfExtractionResult(
+                success=False,
+                text="",
+                page_count=page_count,
+                layout_hash=layout_hash,
+                extraction_method=method,
+                pages_native_text=pages_native,
+                pages_ocr=pages_ocr,
+                ocr_failures=ocr_failures,
+                ocr_confidence=mean_conf,
+                extraction_warnings=warnings,
+                error_code=error_code,
+                error_message=error_message,
+            )
+
+        return PdfExtractionResult(
+            success=True,
+            text=full_text,
+            page_count=page_count,
+            layout_hash=layout_hash,
+            extraction_method=method,
+            pages_native_text=pages_native,
+            pages_ocr=pages_ocr,
+            ocr_failures=ocr_failures,
+            ocr_confidence=mean_conf,
+            extraction_warnings=warnings,
+        )
+    finally:
+        doc.close()
