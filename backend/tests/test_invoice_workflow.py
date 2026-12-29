@@ -211,6 +211,7 @@ def test_6_manual_correction_and_human_review_workflow(
             f"Invoice Number: INV-{uuid.uuid4().hex[:6].upper()}",
             "Invoice Date: 2026-12-18",
             "Currency: AUD",
+            "Lamp Repair | 1 | 100.00 | 0.00 | 100.00",
             "Subtotal: 100.00",
             "Tax Amount: 10.00",
             "Total Amount: 150.00",  # intentional mismatch

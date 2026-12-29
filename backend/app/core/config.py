@@ -52,13 +52,23 @@ class Settings(BaseSettings):
                 if part.strip().strip('"').strip("'")
             ]
         return ["http://localhost:5173", "http://127.0.0.1:5173"]
-    UPLOAD_DIR: Path = _BACKEND_DIR / "uploads"
+
     MAX_UPLOAD_BYTES: int = 10 * 1024 * 1024  # 10 MB
     OCR_ENABLED: bool = True
     OCR_MAX_PAGES: int = 20
     OCR_DPI: int = 200
     OCR_TIMEOUT_SECONDS: float = 30.0
+    OCR_MIN_CONFIDENCE: float = 0.95
     MIN_NATIVE_TEXT_CHARS: int = 30
+
+    # Key for hashing bank details. Changing it means supplier fingerprints must be re-seeded.
+    BANK_FINGERPRINT_KEY: str = "demo-only-change-me"
+
+    # Optional LLM second reader (any OpenAI-compatible endpoint). Off unless all three are set.
+    LLM_BASE_URL: str | None = None
+    LLM_API_KEY: str | None = None
+    LLM_MODEL: str | None = None
+    LLM_TIMEOUT_SECONDS: float = 20.0
 
     # Database connection string must be provided via environment or .env/.env.local
     DATABASE_URL: str | None = None

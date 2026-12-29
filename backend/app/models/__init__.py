@@ -1,6 +1,7 @@
 """ORM model registry for SmartDocs."""
 
 from app.models.audit_log import AuditLog
+from app.models.document import InvoiceDocument
 from app.models.duplicate_match import InvoiceDuplicateMatch
 from app.models.enums import (
     DuplicateMatchType,
@@ -20,6 +21,7 @@ from app.models.supplier import Supplier
 from app.models.user import User
 
 __all__ = [
+    "InvoiceDocument",
     "AuditLog",
     "DuplicateMatchType",
     "ExportStatus",

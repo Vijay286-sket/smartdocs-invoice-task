@@ -3,6 +3,7 @@
 import uuid
 from datetime import date, datetime
 from decimal import Decimal
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -19,10 +20,11 @@ class InvoiceLineItemInput(BaseModel):
     """Line item payload used for extraction and manual correction."""
 
     description: str = Field(..., min_length=1)
-    quantity: Decimal = Field(..., ge=Decimal("0"))
-    unit_price: Decimal = Field(..., ge=Decimal("0"))
-    tax_amount: Decimal = Field(default=Decimal("0.00"), ge=Decimal("0"))
-    line_total: Decimal = Field(..., ge=Decimal("0"))
+    # Negative values are allowed: credit notes and discounts use them.
+    quantity: Decimal
+    unit_price: Decimal
+    tax_amount: Decimal = Decimal("0.00")
+    line_total: Decimal
 
 
 class InvoiceLineItemRead(InvoiceLineItemInput):
@@ -49,8 +51,9 @@ class ExtractedInvoiceData(BaseModel):
     total_amount: Decimal | None = None
     line_items: list[InvoiceLineItemInput] = Field(default_factory=list)
     layout_hash: str | None = None
-    raw_text_preview: str | None = None
-    extraction_notes: list[str] = Field(default_factory=list)
+    bank_account: str | None = None
+    bank_routing: str | None = None
+    is_credit_note: bool = False
 
 
 class VerificationReason(BaseModel):
@@ -93,6 +96,25 @@ class DuplicateMatchRead(BaseModel):
     match_type: DuplicateMatchType
     signal_score: Decimal
     reason_code: str
+    signals_json: dict[str, Any]
+    created_at: datetime
+    candidate: "MatchedInvoiceRead | None" = None
+
+
+class MatchedInvoiceRead(BaseModel):
+    """The other invoice in a duplicate or revision match, for side-by-side comparison."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    vendor_name: str | None
+    invoice_number: str | None
+    invoice_date: date | None
+    currency: str | None
+    subtotal: Decimal | None
+    tax_amount: Decimal | None
+    total_amount: Decimal | None
+    lifecycle_status: InvoiceLifecycleStatus
     created_at: datetime
 
 
@@ -119,8 +141,10 @@ class InvoiceReviewRead(BaseModel):
 
 
 class InvoiceUpdateRequest(BaseModel):
-    """Manual correction payload for extracted invoice fields."""
+    """Manual correction payload. Only the fields present in the request are changed."""
 
+    vendor_name: str | None = Field(default=None, max_length=255)
+    vendor_tax_id: str | None = Field(default=None, max_length=64)
     invoice_number: str | None = None
     invoice_date: date | None = None
     due_date: date | None = None
@@ -129,8 +153,8 @@ class InvoiceUpdateRequest(BaseModel):
     tax_amount: Decimal | None = None
     total_amount: Decimal | None = None
     line_items: list[InvoiceLineItemInput] | None = None
-    actor_email: str = Field(default="clerk@council.local", max_length=320)
-    reason: str = Field(default="Manual field correction during review")
+    actor_email: str = Field(..., min_length=3, max_length=320)
+    reason: str = Field(..., min_length=1)
 
 
 class InvoiceRead(BaseModel):
@@ -141,14 +165,14 @@ class InvoiceRead(BaseModel):
     id: uuid.UUID
     supplier_id: uuid.UUID | None
     supplier_name: str | None = None
-    invoice_number: str
-    normalized_invoice_number: str
-    invoice_date: date
+    vendor_name: str | None = None
+    invoice_number: str | None
+    invoice_date: date | None
     due_date: date | None
-    currency: str
-    subtotal: Decimal
-    tax_amount: Decimal
-    total_amount: Decimal
+    currency: str | None
+    subtotal: Decimal | None
+    tax_amount: Decimal | None
+    total_amount: Decimal | None
     document_sha256: str
     lifecycle_status: InvoiceLifecycleStatus
     verification_status: InvoiceVerificationStatus
@@ -161,6 +185,9 @@ class InvoiceRead(BaseModel):
 class InvoiceDetailRead(InvoiceRead):
     """Detailed invoice response including line items, reviews, and verification reasons."""
 
+    vendor_tax_id: str | None = None
+    extraction_meta: dict[str, Any] = Field(default_factory=dict)
+    has_document: bool = False
     line_items: list[InvoiceLineItemRead] = Field(default_factory=list)
     reviews: list[InvoiceReviewRead] = Field(default_factory=list)
     duplicate_matches: list[DuplicateMatchRead] = Field(default_factory=list)

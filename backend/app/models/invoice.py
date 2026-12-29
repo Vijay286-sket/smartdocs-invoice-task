@@ -3,7 +3,7 @@
 import uuid
 from datetime import date
 from decimal import Decimal
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import (
     CheckConstraint,
@@ -18,7 +18,7 @@ from sqlalchemy import (
     UniqueConstraint,
     text,
 )
-from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
@@ -62,18 +62,29 @@ class Invoice(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         nullable=True,
         index=True,
     )
-    invoice_number: Mapped[str] = mapped_column(String(128), nullable=False)
-    normalized_invoice_number: Mapped[str] = mapped_column(
+    # Extracted values are NULL when the invoice did not show them. Never use placeholders.
+    vendor_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    vendor_tax_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # Keyed hash of the bank details printed on the invoice; the raw value is not stored.
+    bank_fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    extraction_meta: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb")
+    )
+    verification_reasons: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
+    )
+    invoice_number: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    normalized_invoice_number: Mapped[str | None] = mapped_column(
         String(128),
-        nullable=False,
+        nullable=True,
         index=True,
     )
-    invoice_date: Mapped[date] = mapped_column(Date, nullable=False, index=True)
+    invoice_date: Mapped[date | None] = mapped_column(Date, nullable=True, index=True)
     due_date: Mapped[date | None] = mapped_column(Date, nullable=True)
-    currency: Mapped[str] = mapped_column(String(3), nullable=False)
-    subtotal: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False)
-    tax_amount: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False)
-    total_amount: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False)
+    currency: Mapped[str | None] = mapped_column(String(3), nullable=True)
+    subtotal: Mapped[Decimal | None] = mapped_column(Numeric(18, 4), nullable=True)
+    tax_amount: Mapped[Decimal | None] = mapped_column(Numeric(18, 4), nullable=True)
+    total_amount: Mapped[Decimal | None] = mapped_column(Numeric(18, 4), nullable=True)
     document_sha256: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     supplier_cluster_key: Mapped[str | None] = mapped_column(
         String(128),

@@ -3,7 +3,6 @@
 import hashlib
 import time
 from dataclasses import dataclass, field
-from pathlib import Path
 
 import pymupdf as fitz
 
@@ -28,6 +27,7 @@ class PdfExtractionResult:
     text: str
     page_count: int
     layout_hash: str | None
+    row_text: str = ""
     extraction_method: str = "pymupdf"  # "pymupdf" | "openocr" | "hybrid" | "none"
     pages_native_text: int = 0
     pages_ocr: int = 0
@@ -39,29 +39,51 @@ class PdfExtractionResult:
     error_message: str | None = None
 
 
-def validate_and_hash_pdf(content: bytes, filename: str, max_bytes: int) -> str:
-    """Validate PDF extension, size, and magic bytes, then return SHA-256 hex."""
-    if not filename or not filename.lower().endswith(".pdf"):
-        raise PDFValidationError("Only .pdf files are supported.")
+def detect_media_type(content: bytes) -> str | None:
+    """Identify the file from its first bytes, never from its name."""
+    if content.lstrip()[:5] == b"%PDF-":
+        return "application/pdf"
+    if content.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if content.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    return None
+
+
+def validate_upload(content: bytes, max_bytes: int) -> tuple[str, str]:
+    """Check size and real file type. Return (SHA-256 hex, media type)."""
     if not content:
         raise PDFValidationError("Uploaded file is empty.")
     if len(content) > max_bytes:
         raise PDFValidationError(
             f"Uploaded file exceeds maximum allowed size of {max_bytes // (1024 * 1024)} MB."
         )
-    if not content.lstrip()[:5].startswith(b"%PDF-"):
-        raise PDFValidationError("File content does not have a valid %PDF- header.")
+    media_type = detect_media_type(content)
+    if media_type is None:
+        raise PDFValidationError("Only PDF, PNG and JPEG invoices are supported.")
+    return hashlib.sha256(content).hexdigest(), media_type
 
-    return hashlib.sha256(content).hexdigest()
 
-
-def save_upload_file(content: bytes, sha256: str, upload_dir: Path) -> Path:
-    """Persist the raw PDF outside PostgreSQL keyed by its SHA-256 digest."""
-    upload_dir.mkdir(parents=True, exist_ok=True)
-    target = upload_dir / f"{sha256}.pdf"
-    if not target.exists():
-        target.write_bytes(content)
-    return target
+def _rows_as_text(words: list[tuple]) -> str:
+    """List page words cell by cell, top to bottom, so a label sits next to its value."""
+    rows: list[list[tuple]] = []
+    for word in sorted(words, key=lambda w: ((w[1] + w[3]) / 2, w[0])):
+        middle = (word[1] + word[3]) / 2
+        if rows and abs(middle - (rows[-1][0][1] + rows[-1][0][3]) / 2) <= 3.5:
+            rows[-1].append(word)
+        else:
+            rows.append([word])
+    cells: list[str] = []
+    for row in rows:
+        row.sort(key=lambda w: w[0])
+        previous_end = None
+        for word in row:
+            if previous_end is not None and word[0] - previous_end <= 12:
+                cells[-1] += f" {word[4]}"
+            else:
+                cells.append(word[4])
+            previous_end = word[2]
+    return "\n".join(cells)
 
 
 def _has_usable_native_text(page_text: str, min_chars: int) -> bool:
@@ -83,8 +105,13 @@ def extract_pdf_text(
     ocr_timeout_seconds: float = 30.0,
 ) -> PdfExtractionResult:
     """Extract text page-by-page using PyMuPDF first and OpenOCRv2 as fallback."""
+    is_pdf = detect_media_type(content) in ("application/pdf", None)
     try:
-        doc = fitz.open(stream=content, filetype="pdf")
+        doc = fitz.open(stream=content, filetype="pdf" if is_pdf else None)
+        if not is_pdf:
+            content = doc.convert_to_pdf()
+            doc.close()
+            doc = fitz.open(stream=content, filetype="pdf")
     except Exception as exc:
         return PdfExtractionResult(
             success=False,
@@ -99,6 +126,7 @@ def extract_pdf_text(
     try:
         page_count = len(doc)
         pages_text: list[str] = []
+        rows_text: list[str] = []
         layout_tokens: list[str] = [f"pages:{page_count}"]
         warnings: list[str] = []
         ocr_confidences: list[float] = []
@@ -118,6 +146,7 @@ def extract_pdf_text(
 
             if _has_usable_native_text(native_text, min_native_chars):
                 pages_text.append(native_text.strip())
+                rows_text.append(_rows_as_text(page.get_text("words") or []))
                 pages_native += 1
                 plumber_page = (
                     plumber_out.pages[idx]
@@ -176,6 +205,7 @@ def extract_pdf_text(
 
             if ocr_res.text:
                 pages_text.append(ocr_res.text)
+                rows_text.append(ocr_res.text)
             else:
                 warnings.append(f"Page {idx + 1}: OpenOCRv2 returned no text.")
 
@@ -223,6 +253,7 @@ def extract_pdf_text(
             success=True,
             text=full_text,
             page_count=page_count,
+            row_text="\n".join(rows_text),
             layout_hash=layout_hash,
             extraction_method=method,
             pages_native_text=pages_native,

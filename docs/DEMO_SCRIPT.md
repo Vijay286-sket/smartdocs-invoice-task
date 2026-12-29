@@ -1,44 +1,19 @@
-# SmartDocs — 3–5 Minute Demo Video Script
+# Demo script (about 4 minutes)
 
-**Target Duration:** ~4 minutes  
-**Pre-requisites:** Backend running on `http://localhost:8000` (pointing to Neon `dev` branch), frontend running on `http://localhost:5173`, synthetic PDFs ready in `demo_invoices/`.
+**Before recording**
 
----
+- Open the live app once and wait until it responds.
+- Use invoices that are not in the list yet. If `BW/2291` is already there from an earlier run, use a fresh local database.
+- Have the files in `demo_invoices/messy/` ready.
 
-## 0:00 – 0:40 | Introduction & Architecture Overview
-- **Show:** `README.md` or terminal/IDE view + SmartDocs UI at `http://localhost:5173`.
-- **Narration:**
-  > "Hi, this is SmartDocs — an AI-assisted invoice extraction and verification system built for the city council invoice-processing challenge. The stack is FastAPI, synchronous SQLAlchemy 2.0, Alembic, PostgreSQL on an isolated Neon development branch, PyMuPDF for PDF text extraction, and a React + TypeScript frontend. Importantly, no LLM is allowed to invent financial numbers or approve invoices — all arithmetic, duplicate, and required-field checks are deterministic Python rules backed by `Decimal` precision."
-
-## 0:40 – 1:25 | Scenario 1: Upload Valid Synthetic Invoice
-- **Action:** In **1. Upload Invoice PDF**, select `demo_invoices/01_synthetic_valid_invoice.pdf` and click **Upload & Verify**.
-- **Point out:**
-  - Intake status (`completed`), extracted invoice number (`SYN-2026-001`), currency (`AUD`), subtotal (`1100.00`), tax (`110.00`), total (`1210.00`), and the 2 extracted line items.
-  - Verification reason codes (`SUPPLIER_NOT_REGISTERED` if no supplier is seeded in `dev`, or `ALL_CHECKS_PASSED` when matched to an active supplier).
-
-## 1:25 – 2:00 | Scenario 2: Exact-File Duplicate Quarantine
-- **Action:** Upload `demo_invoices/01_synthetic_valid_invoice.pdf` a second time.
-- **Point out:**
-  - The system computes the SHA-256 hash, preserves the repeated upload attempt in `invoice_intakes` with status `duplicate_quarantined`, links `duplicate_of_intake_id` to the original intake, and flags `EXACT_FILE_DUPLICATE` without creating a second invoice row.
-
-## 2:00 – 2:45 | Scenario 3 & 4: Total Mismatch & Missing Fields
-- **Action 1:** Upload `demo_invoices/02_synthetic_total_mismatch.pdf`.
-  - **Point out:** `invalid` status with `HEADER_TOTAL_MISMATCH` (`300 + 30 != 999`) and `LINE_ITEMS_TOTAL_MISMATCH`.
-- **Action 2:** Upload `demo_invoices/03_synthetic_missing_fields.pdf`.
-  - **Point out:** `invalid` status with `MISSING_INVOICE_NUMBER` and `MISSING_TOTAL_AMOUNT` — missing values are never guessed.
-
-## 2:45 – 3:15 | Scenario 5: Scanned / Empty PDF (Honest Failure)
-- **Action:** Upload `demo_invoices/04_synthetic_scanned_empty.pdf`.
-- **Point out:**
-  - Intake status is `processing_failed` with `SCANNED_OR_EMPTY_PDF` ("OCR is not yet enabled"). We fail transparently rather than fabricating extracted text.
-
-## 3:15 – 4:10 | Scenario 6: Correction, Maker-Checker & Supervisor Review
-- **Action:** Upload `demo_invoices/05_synthetic_correction_candidate.pdf` (total `150.00` vs `100.00 + 10.00`).
-- **Action:** Under **Correct Extracted Fields**, change **Total** to `110.00` (with clerk email `clerk@council.local`) and click **Save Correction & Re-Verify**.
-- **Action:** Under **Record Human Review**, submit `approved` as `supervisor@council.local` with comment `"Verified after correction"`.
-- **Point out:**
-  - `lifecycle_status` updates to `approved`, the review is retained in **Review History** (`invoice_reviews` uses `ON DELETE RESTRICT`), and maker-checker blocks the clerk from approving their own correction.
-
-## 4:10 – 4:30 | Closing
-- **Narration:**
-  > "All 6 end-to-end scenarios are also covered by automated `pytest` tests against the Neon `dev` branch, and `npm run build` passes cleanly. Thank you!"
+| Time | Do | Say |
+|---|---|---|
+| 0:00 | Show the Overview page | "A council paid the same invoice twice last month. This tool reads invoices and tells the clerk which are safe to approve and which need a closer look." |
+| 0:25 | Upload `m1_trade_layout.pdf` and open it | "The original is on the left and what the tool read is on the right. All checks passed, but a person still decides." |
+| 1:00 | Approve it as `supervisor@council.local` | "Now this bill is approved." |
+| 1:15 | Upload `m2_phone_photo_of_m1.jpg` | "Here is the same bill again, as a photo. It is a different file, so comparing files would miss it. The tool reads the photo, recognises the bill and blocks it. This is the double payment we wanted to stop." |
+| 1:55 | Upload `m3_revised_total.pdf` | "Same number, different total. This is a corrected invoice, so the clerk compares both versions." |
+| 2:20 | Upload `m4_changed_bank.pdf` | "The bank account differs from our approved record. The clerk must check using contact details already on file." |
+| 2:45 | Upload `05_synthetic_correction_candidate.pdf`, correct the total to 110.00 and save | "The total did not add up. I correct it, and the checks run again. I cannot approve my own correction." |
+| 3:20 | Upload `m9_very_poor_photo.jpg` | "Here the tool gets it wrong. It misread the invoice number. But it marks the invoice as invalid, so nobody approves it by accident." |
+| 3:45 | Show the known limits in the README | "There is no login yet, only English labels work, and I tested with made-up invoices. Next I would add sign-in and measure accuracy on real ones." |
