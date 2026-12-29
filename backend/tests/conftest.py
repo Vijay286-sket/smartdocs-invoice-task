@@ -1,7 +1,6 @@
-"""Pytest fixtures using savepoint-isolated sessions against Neon dev PostgreSQL."""
+"""Pytest fixtures using savepoint-isolated sessions against PostgreSQL."""
 
 from collections.abc import Generator
-from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -28,13 +27,13 @@ def db_session() -> Generator[Session, None, None]:
 
 
 @pytest.fixture
-def client(db_session: Session, tmp_path: Path) -> Generator[TestClient, None, None]:
+def client(db_session: Session) -> Generator[TestClient, None, None]:
     """Provide a FastAPI TestClient wired to the isolated DB session and temp uploads."""
     app = create_app()
     base_settings = get_settings()
     test_settings = Settings(
         DATABASE_URL=base_settings.DATABASE_URL,
-        UPLOAD_DIR=tmp_path / "uploads",
+        LLM_API_KEY=None,  # Tests never call a real model.
     )
 
     def _override_get_db() -> Generator[Session, None, None]:

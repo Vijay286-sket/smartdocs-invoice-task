@@ -2,7 +2,7 @@
 
 import uuid
 
-from fastapi import APIRouter, Depends, File, UploadFile
+from fastapi import APIRouter, Depends, File, Response, UploadFile
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
@@ -18,6 +18,7 @@ from app.schemas.invoice import (
 )
 from app.services.invoice_service import (
     get_invoice_detail,
+    get_invoice_document,
     list_intakes,
     list_invoices,
     process_invoice_upload,
@@ -33,13 +34,13 @@ router = APIRouter(prefix="/invoices", tags=["invoices"])
     response_model=UploadInvoiceResponse,
     summary="Upload and verify an invoice PDF",
 )
-async def upload_invoice(
+def upload_invoice(
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> UploadInvoiceResponse:
-    """Validate, hash, extract text via PyMuPDF, verify, and persist an invoice PDF."""
-    content = await file.read()
+    """Validate, hash, read, check and store an invoice. Runs in a worker thread because OCR is slow."""
+    content = file.file.read(settings.MAX_UPLOAD_BYTES + 1)
     return process_invoice_upload(
         db,
         content=content,
@@ -81,6 +82,17 @@ def get_invoice(
     return get_invoice_detail(db, invoice_id)
 
 
+@router.get("/{invoice_id}/document", summary="View the original uploaded file")
+def get_document(invoice_id: uuid.UUID, db: Session = Depends(get_db)) -> Response:
+    """Return the original file for display beside the extracted fields."""
+    document = get_invoice_document(db, invoice_id)
+    return Response(
+        content=document.content,
+        media_type=document.media_type,
+        headers={"Content-Disposition": "inline", "X-Content-Type-Options": "nosniff"},
+    )
+
+
 @router.patch(
     "/{invoice_id}",
     response_model=InvoiceDetailRead,
@@ -90,9 +102,10 @@ def patch_invoice(
     invoice_id: uuid.UUID,
     payload: InvoiceUpdateRequest,
     db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
 ) -> InvoiceDetailRead:
     """Apply manual corrections and re-run deterministic verification."""
-    return update_invoice_fields(db, invoice_id, payload)
+    return update_invoice_fields(db, invoice_id, payload, settings)
 
 
 @router.post(
@@ -104,6 +117,7 @@ def review_invoice(
     invoice_id: uuid.UUID,
     payload: InvoiceReviewCreate,
     db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
 ) -> InvoiceReviewRead:
     """Record a human review decision and update invoice lifecycle status."""
-    return submit_invoice_review(db, invoice_id, payload)
+    return submit_invoice_review(db, invoice_id, payload, settings)

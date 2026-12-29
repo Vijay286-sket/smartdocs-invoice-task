@@ -1,16 +1,17 @@
-"""Invoice upload, persistence, correction, and human review services."""
+"""Invoice upload, checking, correction and human review."""
 
 import hashlib
 import uuid
-from datetime import date
-from decimal import Decimal
+from typing import Any
 
 from fastapi import HTTPException, status
-from sqlalchemy import desc, func, select
+from sqlalchemy import desc, select, text
 from sqlalchemy.orm import Session, selectinload
 
 from app.core.config import Settings
 from app.models.audit_log import AuditLog
+from app.models.document import InvoiceDocument
+from app.models.duplicate_match import InvoiceDuplicateMatch
 from app.models.enums import (
     IntakeStatus,
     InvoiceLifecycleStatus,
@@ -24,6 +25,7 @@ from app.models.invoice_review import InvoiceReview
 from app.models.supplier import Supplier
 from app.models.user import User
 from app.schemas.invoice import (
+    DuplicateMatchRead,
     ExtractedInvoiceData,
     InvoiceDetailRead,
     InvoiceIntakeRead,
@@ -32,50 +34,26 @@ from app.schemas.invoice import (
     InvoiceReviewCreate,
     InvoiceReviewRead,
     InvoiceUpdateRequest,
+    MatchedInvoiceRead,
     UploadInvoiceResponse,
     VerificationReason,
     VerificationResult,
 )
+from app.services.duplicate_service import evaluate_duplicates, find_related, link_revision
 from app.services.invoice_parser import parse_invoice_text
-from app.services.pdf_extractor import (
-    PDFValidationError,
-    extract_pdf_text,
-    save_upload_file,
-    validate_and_hash_pdf,
+from app.services.llm_service import apply_llm_second_reader
+from app.services.pdf_extractor import PDFValidationError, extract_pdf_text, validate_upload
+from app.services.supplier_service import (
+    bank_fingerprint,
+    match_supplier,
+    normalize_supplier_name,
+    normalize_tax_id,
 )
-from app.services.supplier_service import match_supplier
 from app.services.verification import (
     compute_line_items_signature,
     normalize_invoice_number,
     verify_invoice_data,
 )
-
-
-def _resolve_supplier(
-    db: Session, extracted: ExtractedInvoiceData
-) -> tuple[Supplier | None, bool]:
-    """Resolve an existing supplier via the Approved Supplier Master (never bank details)."""
-    return match_supplier(
-        db,
-        supplier_code=extracted.supplier_code,
-        tax_id=extracted.vendor_tax_id,
-        vendor_name=extracted.vendor_name,
-    )
-
-
-def _compute_supplier_cluster_key(
-    supplier: Supplier | None,
-    extracted: ExtractedInvoiceData,
-) -> str | None:
-    """Compute supplier cluster key from supplier ID or normalized tax/name (never bank info)."""
-    if supplier is not None:
-        return f"sup:{supplier.id}"
-    if extracted.vendor_tax_id:
-        return f"tax:{extracted.vendor_tax_id.strip().upper()}"
-    if extracted.vendor_name:
-        slug = "".join(ch for ch in extracted.vendor_name.lower() if ch.isalnum())
-        return f"name:{hashlib.sha256(slug.encode('utf-8')).hexdigest()[:16]}"
-    return None
 
 
 def _get_or_create_user(
@@ -85,6 +63,7 @@ def _get_or_create_user(
     role: UserRole = UserRole.SUPERVISOR,
 ) -> User:
     """Find or create a reviewer/actor user for MVP workflow tracking."""
+    email = email.strip().lower()
     user = db.scalar(select(User).where(User.email == email))
     if user:
         return user
@@ -125,40 +104,144 @@ def _append_audit_log(
     )
 
 
-def _build_invoice_detail(
-    invoice: Invoice,
-    reasons: list[VerificationReason] | None = None,
-) -> InvoiceDetailRead:
-    """Convert an Invoice ORM instance to InvoiceDetailRead."""
-    if reasons is None:
-        extracted = ExtractedInvoiceData(
-            vendor_name=invoice.supplier.legal_name if invoice.supplier else None,
-            invoice_number=invoice.invoice_number,
-            invoice_date=invoice.invoice_date,
-            due_date=invoice.due_date,
-            currency=invoice.currency,
-            subtotal=invoice.subtotal,
-            tax_amount=invoice.tax_amount,
-            total_amount=invoice.total_amount,
-            line_items=[
-                InvoiceLineItemInput(
-                    description=li.description,
-                    quantity=li.quantity,
-                    unit_price=li.unit_price,
-                    tax_amount=li.tax_amount,
-                    line_total=li.line_total,
-                )
-                for li in invoice.line_items
-            ],
-        )
-        reasons = verify_invoice_data(extracted, supplier=invoice.supplier).reasons
+def _extracted_from(invoice: Invoice) -> ExtractedInvoiceData:
+    """Rebuild the checked fields from the stored invoice."""
+    return ExtractedInvoiceData(
+        vendor_name=invoice.vendor_name,
+        vendor_tax_id=invoice.vendor_tax_id,
+        supplier_code=invoice.extraction_meta.get("supplier_code"),
+        invoice_number=invoice.invoice_number,
+        invoice_date=invoice.invoice_date,
+        due_date=invoice.due_date,
+        currency=invoice.currency,
+        subtotal=invoice.subtotal,
+        tax_amount=invoice.tax_amount,
+        total_amount=invoice.total_amount,
+        is_credit_note=bool(invoice.extraction_meta.get("is_credit_note")),
+        line_items=[
+            InvoiceLineItemInput(
+                description=li.description,
+                quantity=li.quantity,
+                unit_price=li.unit_price,
+                tax_amount=li.tax_amount,
+                line_total=li.line_total,
+            )
+            for li in invoice.line_items
+        ],
+    )
 
-    return InvoiceDetailRead(
+
+def _supplier_cluster_key(supplier: Supplier | None, data: ExtractedInvoiceData) -> str | None:
+    """Group invoices by supplier ID, else tax ID, else name. Never by bank details."""
+    if supplier is not None:
+        return f"sup:{supplier.id}"
+    if normalize_tax_id(data.vendor_tax_id):
+        return f"tax:{normalize_tax_id(data.vendor_tax_id)}"
+    name = normalize_supplier_name(data.vendor_name)
+    return f"name:{hashlib.sha256(name.encode()).hexdigest()[:16]}" if name else None
+
+
+def _bank_reason(invoice: Invoice, supplier: Supplier | None) -> VerificationReason | None:
+    if invoice.bank_fingerprint is None or supplier is None:
+        return None
+    approved = (supplier.approved_bank_details or {}).get("fingerprint")
+    if approved == invoice.bank_fingerprint:
+        return None
+    message = (
+        "Bank details differ from the approved supplier record. Confirm using contact details "
+        "already on file, not the ones printed on this invoice."
+        if approved
+        else "The invoice shows bank details, but none are approved for this supplier to compare with."
+    )
+    return VerificationReason(code="REV_BANK_CHANGE", severity="warning", message=message)
+
+
+def _extraction_reasons(meta: dict[str, Any], settings: Settings) -> list[VerificationReason]:
+    """Turn doubts about the reading itself into findings."""
+    reasons: list[VerificationReason] = []
+
+    def warn(code: str, message: str) -> None:
+        reasons.append(VerificationReason(code=code, severity="warning", message=message))
+
+    confidence = meta.get("ocr_confidence")
+    if confidence is not None and confidence < settings.OCR_MIN_CONFIDENCE:
+        warn("REV_OCR_LOW", f"Poor scan: text was read with {confidence:.0%} confidence. Check every field.")
+    if meta.get("warnings"):
+        warn("REV_OCR_LOW", "Part of the document was not read: " + " ".join(meta["warnings"]))
+    if meta.get("ai_filled"):
+        fields = ", ".join(f.replace("_", " ") for f in meta["ai_filled"])
+        warn("REV_AI_FILLED", f"Read by AI, not by the rules: {fields}. Compare with the document.")
+    for name, value in (meta.get("ai_disputed") or {}).items():
+        warn("REV_AI_DISAGREES", f"AI read {name.replace('_', ' ')} as {value}. Check the document.")
+    if meta.get("legacy"):
+        warn(
+            "REV_LEGACY_RECORD",
+            "Processed by an earlier version with weaker checks. Compare every field with the original invoice.",
+        )
+    return reasons
+
+
+def _evaluate(db: Session, invoice: Invoice, settings: Settings) -> VerificationResult:
+    """Run every check on the stored invoice and save the result with it."""
+    data = _extracted_from(invoice)
+    supplier, mismatch = match_supplier(
+        db,
+        supplier_code=data.supplier_code,
+        tax_id=data.vendor_tax_id,
+        vendor_name=data.vendor_name,
+    )
+    invoice.supplier = supplier
+    invoice.supplier_cluster_key = _supplier_cluster_key(supplier, data)
+    invoice.normalized_invoice_number = normalize_invoice_number(data.invoice_number) or None
+    invoice.line_items_signature = compute_line_items_signature(data.line_items)
+    db.flush()
+
+    extra = _extraction_reasons(invoice.extraction_meta, settings)
+    bank_reason = _bank_reason(invoice, supplier)
+    if bank_reason:
+        extra.append(bank_reason)
+    extra.extend(evaluate_duplicates(db, invoice))
+
+    result = verify_invoice_data(
+        data,
+        supplier=supplier,
+        supplier_identity_mismatch=mismatch,
+        supplier_matched_by_name_only=bool(
+            supplier
+            and supplier.tax_registration_number
+            and not data.vendor_tax_id
+            and not data.supplier_code
+        ),
+        extra_reasons=extra,
+    )
+    invoice.verification_status = result.verification_status
+    invoice.verification_reasons = [r.model_dump() for r in result.reasons]
+    db.flush()
+    return result
+
+
+def _reevaluate_open(db: Session, invoices: list[Invoice], settings: Settings) -> None:
+    """Refresh other undecided invoices whose duplicate findings may have changed."""
+    for other in invoices:
+        if other.lifecycle_status == InvoiceLifecycleStatus.IN_REVIEW:
+            _evaluate(db, other, settings)
+
+
+def _lock_invoice_decisions(db: Session) -> None:
+    """Serialize duplicate checks and decisions until commit.
+
+    Without this, two copies processed at the same moment would not see each other.
+    """
+    db.execute(text("SELECT pg_advisory_xact_lock(724001)"))
+
+
+def _invoice_fields(invoice: Invoice) -> dict[str, Any]:
+    return dict(
         id=invoice.id,
         supplier_id=invoice.supplier_id,
         supplier_name=invoice.supplier.legal_name if invoice.supplier else None,
+        vendor_name=invoice.vendor_name,
         invoice_number=invoice.invoice_number,
-        normalized_invoice_number=invoice.normalized_invoice_number,
         invoice_date=invoice.invoice_date,
         due_date=invoice.due_date,
         currency=invoice.currency,
@@ -172,115 +255,128 @@ def _build_invoice_detail(
         revision_seq=invoice.revision_seq,
         created_at=invoice.created_at,
         updated_at=invoice.updated_at,
-        line_items=invoice.line_items,
-        reviews=invoice.reviews,
-        duplicate_matches=invoice.duplicate_matches,
-        verification_reasons=reasons,
     )
 
 
-def _load_invoice_with_relations(db: Session, invoice_id: uuid.UUID) -> Invoice | None:
-    """Load an invoice with supplier, line items, reviews, and duplicate matches."""
-    stmt = (
+def _get_invoice_or_404(db: Session, invoice_id: uuid.UUID) -> Invoice:
+    invoice = db.scalar(
         select(Invoice)
         .options(
             selectinload(Invoice.supplier),
             selectinload(Invoice.line_items),
             selectinload(Invoice.reviews),
-            selectinload(Invoice.duplicate_matches),
+            selectinload(Invoice.duplicate_matches).selectinload(
+                InvoiceDuplicateMatch.candidate_invoice
+            ),
         )
         .where(Invoice.id == invoice_id)
+        .execution_options(populate_existing=True)
     )
-    return db.scalar(stmt)
+    if invoice is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Invoice not found.")
+    return invoice
 
 
-def process_invoice_upload(
-    db: Session,
-    *,
-    content: bytes,
-    filename: str,
-    settings: Settings,
-) -> UploadInvoiceResponse:
-    """Validate, hash, extract, verify, and persist an uploaded invoice PDF."""
-    try:
-        sha256 = validate_and_hash_pdf(content, filename, settings.MAX_UPLOAD_BYTES)
-    except PDFValidationError as exc:
+def get_invoice_detail(db: Session, invoice_id: uuid.UUID) -> InvoiceDetailRead:
+    """Return an invoice with the findings that were saved when it was last checked."""
+    invoice = _get_invoice_or_404(db, invoice_id)
+    matches = []
+    for match in invoice.duplicate_matches:
+        read = DuplicateMatchRead.model_validate(match)
+        read.candidate = MatchedInvoiceRead.model_validate(match.candidate_invoice)
+        matches.append(read)
+    has_document = db.scalar(
+        select(InvoiceDocument.sha256).where(InvoiceDocument.sha256 == invoice.document_sha256)
+    )
+    return InvoiceDetailRead(
+        **_invoice_fields(invoice),
+        vendor_tax_id=invoice.vendor_tax_id,
+        extraction_meta=invoice.extraction_meta,
+        has_document=has_document is not None,
+        line_items=invoice.line_items,
+        reviews=invoice.reviews,
+        duplicate_matches=matches,
+        verification_reasons=invoice.verification_reasons,
+    )
+
+
+def get_invoice_document(db: Session, invoice_id: uuid.UUID) -> InvoiceDocument:
+    """Return the original uploaded file."""
+    invoice = _get_invoice_or_404(db, invoice_id)
+    document = db.get(InvoiceDocument, invoice.document_sha256)
+    if document is None:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(exc),
-        ) from exc
+            status.HTTP_404_NOT_FOUND, detail="The original file is not stored for this invoice."
+        )
+    return document
 
-    save_upload_file(content, sha256, settings.UPLOAD_DIR)
 
-    # 1. Exact-file duplicate check against prior intakes (preserve every upload attempt)
-    prior_intake = db.scalar(
-        select(InvoiceIntake)
-        .where(InvoiceIntake.document_sha256 == sha256)
-        .order_by(InvoiceIntake.received_at.asc())
+def _quarantine_repeat(
+    db: Session, prior: InvoiceIntake, sha256: str, filename: str
+) -> UploadInvoiceResponse:
+    """Log a byte-identical repeat and link it to the original instead of creating an invoice."""
+    intake = InvoiceIntake(
+        document_sha256=sha256,
+        original_filename=filename,
+        invoice_id=prior.invoice_id,
+        duplicate_of_intake_id=prior.id,
+        intake_status=IntakeStatus.DUPLICATE_QUARANTINED,
     )
-
-    if prior_intake is not None:
-        dup_intake = InvoiceIntake(
-            document_sha256=sha256,
-            original_filename=filename,
-            invoice_id=prior_intake.invoice_id,
-            duplicate_of_intake_id=prior_intake.id,
-            intake_status=IntakeStatus.DUPLICATE_QUARANTINED,
-        )
-        db.add(dup_intake)
-        db.flush()
-
-        _append_audit_log(
-            db,
-            entity_type="invoice_intake",
-            entity_id=dup_intake.id,
-            action="DUPLICATE_INTAKE_DETECTED",
-            after_data={
-                "document_sha256": sha256,
-                "duplicate_of_intake_id": str(prior_intake.id),
-                "linked_invoice_id": str(prior_intake.invoice_id)
-                if prior_intake.invoice_id
-                else None,
-            },
-        )
-        db.commit()
-        db.refresh(dup_intake)
-
-        prior_invoice_detail: InvoiceDetailRead | None = None
-        if prior_intake.invoice_id:
-            prior_inv = _load_invoice_with_relations(db, prior_intake.invoice_id)
-            if prior_inv:
-                dup_reason = VerificationReason(
-                    code="ERR_DUP_SUBMISSION",
-                    severity="error",
-                    message=(
-                        f"Exact SHA-256 duplicate of intake {prior_intake.id} "
-                        f"({prior_intake.original_filename})."
-                    ),
-                )
-                prior_invoice_detail = _build_invoice_detail(prior_inv, [dup_reason])
-
-        verification = VerificationResult(
+    db.add(intake)
+    db.flush()
+    _append_audit_log(
+        db,
+        entity_type="invoice_intake",
+        entity_id=intake.id,
+        action="DUPLICATE_INTAKE_DETECTED",
+        after_data={
+            "document_sha256": sha256,
+            "duplicate_of_intake_id": str(prior.id),
+            "linked_invoice_id": str(prior.invoice_id),
+        },
+    )
+    db.commit()
+    return UploadInvoiceResponse(
+        intake=InvoiceIntakeRead.model_validate(intake),
+        invoice=get_invoice_detail(db, prior.invoice_id),
+        verification=VerificationResult(
             verification_status=InvoiceVerificationStatus.INVALID,
             reasons=[
                 VerificationReason(
                     code="ERR_DUP_SUBMISSION",
                     severity="error",
-                    message=(
-                        f"Exact SHA-256 duplicate of prior upload '{prior_intake.original_filename}'."
-                    ),
+                    message=f"This exact file was already uploaded as '{prior.original_filename}'.",
                 )
             ],
-        )
-        return UploadInvoiceResponse(
-            intake=InvoiceIntakeRead.model_validate(dup_intake),
-            invoice=prior_invoice_detail,
-            verification=verification,
-            is_duplicate=True,
-            message="Exact duplicate PDF detected; intake quarantined and linked to original upload.",
-        )
+        ),
+        is_duplicate=True,
+        message="Exact duplicate file; quarantined and linked to the original upload.",
+    )
 
-    # 2. Extract text with hybrid PyMuPDF + OpenOCRv2 fallback
+
+def _find_prior_intake(db: Session, sha256: str) -> InvoiceIntake | None:
+    """Find an earlier upload that produced an invoice. Failed uploads may be retried."""
+    return db.scalar(
+        select(InvoiceIntake)
+        .where(InvoiceIntake.document_sha256 == sha256, InvoiceIntake.invoice_id.is_not(None))
+        .order_by(InvoiceIntake.received_at.asc())
+    )
+
+
+def process_invoice_upload(
+    db: Session, *, content: bytes, filename: str, settings: Settings
+) -> UploadInvoiceResponse:
+    """Read, check and store an uploaded invoice."""
+    try:
+        sha256, media_type = validate_upload(content, settings.MAX_UPLOAD_BYTES)
+    except PDFValidationError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    prior = _find_prior_intake(db, sha256)
+    if prior is not None:
+        return _quarantine_repeat(db, prior, sha256, filename)
+    db.commit()  # Do not hold a transaction open during slow OCR.
+
     extraction = extract_pdf_text(
         content,
         ocr_enabled=settings.OCR_ENABLED,
@@ -289,290 +385,187 @@ def process_invoice_upload(
         ocr_dpi=settings.OCR_DPI,
         ocr_timeout_seconds=settings.OCR_TIMEOUT_SECONDS,
     )
+    meta: dict[str, Any] = {
+        "method": extraction.extraction_method,
+        "pages": extraction.page_count,
+        "pages_ocr": extraction.pages_ocr,
+        "ocr_confidence": extraction.ocr_confidence,
+        "warnings": extraction.extraction_warnings,
+    }
     if not extraction.success:
-        failed_intake = InvoiceIntake(
+        code = extraction.error_code or "EXTRACTION_FAILED"
+        message = extraction.error_message or "Text extraction failed."
+        intake = InvoiceIntake(
             document_sha256=sha256,
             original_filename=filename,
             invoice_id=None,
             intake_status=IntakeStatus.PROCESSING_FAILED,
         )
-        db.add(failed_intake)
+        db.add(intake)
         db.flush()
-
         _append_audit_log(
             db,
             entity_type="invoice_intake",
-            entity_id=failed_intake.id,
+            entity_id=intake.id,
             action="EXTRACTION_FAILED",
-            after_data={
-                "error_code": extraction.error_code,
-                "error_message": extraction.error_message,
-                "extraction_method": extraction.extraction_method,
-                "pages_total": extraction.page_count,
-                "pages_native_text": extraction.pages_native_text,
-                "pages_ocr": extraction.pages_ocr,
-                "ocr_failures": extraction.ocr_failures,
-                "extraction_warnings": extraction.extraction_warnings,
-            },
+            after_data={"error_code": code, "error_message": message, **meta},
         )
         db.commit()
-        db.refresh(failed_intake)
-
-        verification = VerificationResult(
-            verification_status=InvoiceVerificationStatus.INVALID,
-            reasons=[
-                VerificationReason(
-                    code=extraction.error_code or "EXTRACTION_FAILED",
-                    severity="error",
-                    message=extraction.error_message or "PDF text extraction failed.",
-                )
-            ],
-        )
         return UploadInvoiceResponse(
-            intake=InvoiceIntakeRead.model_validate(failed_intake),
-            invoice=None,
-            verification=verification,
-            is_duplicate=False,
-            message=extraction.error_message or "PDF extraction failed.",
+            intake=InvoiceIntakeRead.model_validate(intake),
+            verification=VerificationResult(
+                verification_status=InvoiceVerificationStatus.INVALID,
+                reasons=[VerificationReason(code=code, severity="error", message=message)],
+            ),
+            message=message,
         )
 
-    # 3. Deterministic structured parsing & verification
-    extracted = parse_invoice_text(
+    data = parse_invoice_text(
         extraction.text,
         layout_hash=extraction.layout_hash,
         tables=extraction.tables,
+        row_text=extraction.row_text,
     )
-    supplier, supplier_mismatch = _resolve_supplier(db, extracted)
-    verification = verify_invoice_data(
-        extracted,
-        supplier=supplier,
-        supplier_identity_mismatch=supplier_mismatch,
-        is_exact_duplicate=False,
-    )
+    meta |= apply_llm_second_reader(data, extraction.text, settings)
+    meta |= {"supplier_code": data.supplier_code, "is_credit_note": data.is_credit_note}
 
-    inv_number = extracted.invoice_number or "MISSING"
-    norm_number = normalize_invoice_number(extracted.invoice_number) or "MISSING"
-    inv_date = extracted.invoice_date or date.today()
-    currency = extracted.currency or "UNK"
-    total_amt = extracted.total_amount if extracted.total_amount is not None else Decimal("0.00")
-    tax_amt = extracted.tax_amount if extracted.tax_amount is not None else Decimal("0.00")
-    subtotal_amt = (
-        extracted.subtotal
-        if extracted.subtotal is not None
-        else (total_amt - tax_amt if extracted.total_amount is not None else Decimal("0.00"))
-    )
+    _lock_invoice_decisions(db)
+    prior = _find_prior_intake(db, sha256)
+    if prior is not None:  # The same file finished processing while this copy was being read.
+        return _quarantine_repeat(db, prior, sha256, filename)
 
+    if db.get(InvoiceDocument, sha256) is None:
+        db.add(InvoiceDocument(sha256=sha256, media_type=media_type, content=content))
     invoice = Invoice(
-        supplier_id=supplier.id if supplier else None,
-        invoice_number=inv_number,
-        normalized_invoice_number=norm_number,
-        invoice_date=inv_date,
-        due_date=extracted.due_date,
-        currency=currency,
-        subtotal=subtotal_amt,
-        tax_amount=tax_amt,
-        total_amount=total_amt,
+        vendor_name=data.vendor_name[:255] if data.vendor_name else None,
+        vendor_tax_id=data.vendor_tax_id[:64] if data.vendor_tax_id else None,
+        invoice_number=data.invoice_number,
+        invoice_date=data.invoice_date,
+        due_date=data.due_date,
+        currency=data.currency,
+        subtotal=data.subtotal,
+        tax_amount=data.tax_amount,
+        total_amount=data.total_amount,
         document_sha256=sha256,
-        supplier_cluster_key=_compute_supplier_cluster_key(supplier, extracted),
-        layout_hash=extracted.layout_hash,
-        line_items_signature=compute_line_items_signature(extracted.line_items),
+        layout_hash=data.layout_hash,
+        bank_fingerprint=bank_fingerprint(
+            data.bank_account, data.bank_routing, settings.BANK_FINGERPRINT_KEY
+        ),
+        extraction_meta=meta,
+        verification_reasons=[],
         lifecycle_status=InvoiceLifecycleStatus.IN_REVIEW,
-        verification_status=verification.verification_status,
+        verification_status=InvoiceVerificationStatus.NEEDS_REVIEW,
         invoice_group_id=uuid.uuid4(),
         revision_seq=1,
+        line_items=[InvoiceLineItem(**item.model_dump()) for item in data.line_items],
     )
-    db.add(invoice)
-    db.flush()
-
-    for item in extracted.line_items:
-        db.add(
-            InvoiceLineItem(
-                invoice_id=invoice.id,
-                description=item.description,
-                quantity=item.quantity,
-                unit_price=item.unit_price,
-                tax_amount=item.tax_amount,
-                line_total=item.line_total,
-            )
-        )
-
     intake = InvoiceIntake(
         document_sha256=sha256,
         original_filename=filename,
-        invoice_id=invoice.id,
+        invoice=invoice,
         intake_status=IntakeStatus.COMPLETED,
     )
-    db.add(intake)
+    db.add_all([invoice, intake])
     db.flush()
 
+    result = _evaluate(db, invoice, settings)
+    link_revision(db, invoice)
+    _reevaluate_open(db, find_related(db, invoice), settings)
     _append_audit_log(
         db,
         entity_type="invoice",
         entity_id=invoice.id,
         action="INVOICE_EXTRACTED_AND_VERIFIED",
         after_data={
-            "verification_status": verification.verification_status.value,
-            "reason_codes": [r.code for r in verification.reasons],
-            "extraction_method": extraction.extraction_method,
-            "pages_total": extraction.page_count,
-            "pages_native_text": extraction.pages_native_text,
-            "pages_ocr": extraction.pages_ocr,
-            "ocr_failures": extraction.ocr_failures,
-            "ocr_confidence": extraction.ocr_confidence,
-            "extraction_warnings": extraction.extraction_warnings,
+            "verification_status": result.verification_status.value,
+            "reason_codes": [r.code for r in result.reasons],
+            **meta,
         },
     )
     db.commit()
-    db.refresh(intake)
-
-    loaded = _load_invoice_with_relations(db, invoice.id)
-    detail = _build_invoice_detail(loaded, verification.reasons) if loaded else None
-
     return UploadInvoiceResponse(
         intake=InvoiceIntakeRead.model_validate(intake),
-        invoice=detail,
-        verification=verification,
-        is_duplicate=False,
+        invoice=get_invoice_detail(db, invoice.id),
+        verification=result,
         message="Invoice uploaded, extracted, and verified.",
     )
 
 
 def list_invoices(db: Session) -> list[InvoiceRead]:
-    """Return all invoices ordered by newest first."""
-    stmt = (
-        select(Invoice)
-        .options(selectinload(Invoice.supplier))
-        .order_by(desc(Invoice.created_at))
+    """Return all invoices, newest first."""
+    rows = db.scalars(
+        select(Invoice).options(selectinload(Invoice.supplier)).order_by(desc(Invoice.created_at))
     )
-    rows = db.scalars(stmt).all()
-    return [
-        InvoiceRead(
-            id=inv.id,
-            supplier_id=inv.supplier_id,
-            supplier_name=inv.supplier.legal_name if inv.supplier else None,
-            invoice_number=inv.invoice_number,
-            normalized_invoice_number=inv.normalized_invoice_number,
-            invoice_date=inv.invoice_date,
-            due_date=inv.due_date,
-            currency=inv.currency,
-            subtotal=inv.subtotal,
-            tax_amount=inv.tax_amount,
-            total_amount=inv.total_amount,
-            document_sha256=inv.document_sha256,
-            lifecycle_status=inv.lifecycle_status,
-            verification_status=inv.verification_status,
-            invoice_group_id=inv.invoice_group_id,
-            revision_seq=inv.revision_seq,
-            created_at=inv.created_at,
-            updated_at=inv.updated_at,
-        )
-        for inv in rows
-    ]
+    return [InvoiceRead(**_invoice_fields(invoice)) for invoice in rows]
 
 
 def list_intakes(db: Session) -> list[InvoiceIntakeRead]:
-    """Return all intake attempts ordered by newest first."""
-    rows = db.scalars(
-        select(InvoiceIntake).order_by(desc(InvoiceIntake.received_at))
-    ).all()
+    """Return all upload attempts, newest first."""
+    rows = db.scalars(select(InvoiceIntake).order_by(desc(InvoiceIntake.received_at)))
     return [InvoiceIntakeRead.model_validate(r) for r in rows]
 
 
-def get_invoice_detail(db: Session, invoice_id: uuid.UUID) -> InvoiceDetailRead:
-    """Fetch a single invoice with line items, reviews, and verification reasons."""
-    invoice = _load_invoice_with_relations(db, invoice_id)
-    if invoice is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Invoice not found.",
-        )
-    return _build_invoice_detail(invoice)
+_EDITABLE = (
+    "vendor_name", "vendor_tax_id", "invoice_number", "invoice_date", "due_date",
+    "currency", "subtotal", "tax_amount", "total_amount",
+)
+
+
+def _snapshot(invoice: Invoice) -> dict[str, Any]:
+    """Record the editable values for the audit log."""
+    values = {name: getattr(invoice, name) for name in _EDITABLE}
+    return {k: None if v is None else str(v) for k, v in values.items()} | {
+        "verification_status": invoice.verification_status.value,
+        "line_items": [
+            f"{li.description} | {li.quantity} | {li.unit_price} | {li.tax_amount} | {li.line_total}"
+            for li in invoice.line_items
+        ],
+    }
 
 
 def update_invoice_fields(
-    db: Session,
-    invoice_id: uuid.UUID,
-    payload: InvoiceUpdateRequest,
+    db: Session, invoice_id: uuid.UUID, payload: InvoiceUpdateRequest, settings: Settings
 ) -> InvoiceDetailRead:
-    """Apply manual corrections to an invoice and re-run deterministic verification."""
-    invoice = _load_invoice_with_relations(db, invoice_id)
-    if invoice is None:
+    """Apply a person's corrections and run every check again."""
+    _lock_invoice_decisions(db)
+    invoice = _get_invoice_or_404(db, invoice_id)
+    if invoice.lifecycle_status != InvoiceLifecycleStatus.IN_REVIEW:
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Invoice not found.",
+            status.HTTP_409_CONFLICT,
+            detail=f"This invoice is {invoice.lifecycle_status.value} and can no longer be edited. "
+            "An approved invoice must first be returned for correction.",
         )
 
-    before_snapshot = {
-        "invoice_number": invoice.invoice_number,
-        "currency": invoice.currency,
-        "subtotal": str(invoice.subtotal),
-        "tax_amount": str(invoice.tax_amount),
-        "total_amount": str(invoice.total_amount),
-    }
-
-    if payload.invoice_number is not None:
-        invoice.invoice_number = payload.invoice_number.strip()
-        invoice.normalized_invoice_number = normalize_invoice_number(invoice.invoice_number)
-    if payload.invoice_date is not None:
-        invoice.invoice_date = payload.invoice_date
-    if payload.due_date is not None:
-        invoice.due_date = payload.due_date
-    if payload.currency is not None:
-        invoice.currency = payload.currency.upper()
-    if payload.subtotal is not None:
-        invoice.subtotal = payload.subtotal
-    if payload.tax_amount is not None:
-        invoice.tax_amount = payload.tax_amount
-    if payload.total_amount is not None:
-        invoice.total_amount = payload.total_amount
-
+    before = _snapshot(invoice)
+    related_before = find_related(db, invoice)
+    changes = payload.model_dump(exclude_unset=True, include=set(_EDITABLE))
+    for name, value in changes.items():
+        if isinstance(value, str):
+            value = value.strip() or None
+        if name == "currency" and value:
+            value = value.upper()
+        setattr(invoice, name, value)
+    corrected = set(changes)
     if payload.line_items is not None:
-        for existing in list(invoice.line_items):
-            db.delete(existing)
-        db.flush()
-        for item in payload.line_items:
-            db.add(
-                InvoiceLineItem(
-                    invoice_id=invoice.id,
-                    description=item.description,
-                    quantity=item.quantity,
-                    unit_price=item.unit_price,
-                    tax_amount=item.tax_amount,
-                    line_total=item.line_total,
-                )
-            )
-        invoice.line_items_signature = compute_line_items_signature(payload.line_items)
+        invoice.line_items = [InvoiceLineItem(**item.model_dump()) for item in payload.line_items]
+        corrected.add("line_items")
 
+    # A field a person has set no longer carries doubts about how it was read.
+    meta = dict(invoice.extraction_meta)
+    meta["ai_filled"] = [f for f in meta.get("ai_filled") or [] if f not in corrected]
+    meta["ai_disputed"] = {
+        k: v for k, v in (meta.get("ai_disputed") or {}).items() if k not in corrected
+    }
+    invoice.extraction_meta = meta
     db.flush()
-    db.refresh(invoice)
-    extracted = ExtractedInvoiceData(
-        vendor_name=invoice.supplier.legal_name if invoice.supplier else None,
-        invoice_number=invoice.invoice_number,
-        invoice_date=invoice.invoice_date,
-        due_date=invoice.due_date,
-        currency=invoice.currency,
-        subtotal=invoice.subtotal,
-        tax_amount=invoice.tax_amount,
-        total_amount=invoice.total_amount,
-        line_items=[
-            InvoiceLineItemInput(
-                description=li.description,
-                quantity=li.quantity,
-                unit_price=li.unit_price,
-                tax_amount=li.tax_amount,
-                line_total=li.line_total,
-            )
-            for li in invoice.line_items
-        ],
-    )
-    verification = verify_invoice_data(extracted, supplier=invoice.supplier)
-    invoice.verification_status = verification.verification_status
+
+    _evaluate(db, invoice, settings)
+    link_revision(db, invoice)
+    related = {i.id: i for i in [*related_before, *find_related(db, invoice)]}
+    _reevaluate_open(db, list(related.values()), settings)
 
     actor = _get_or_create_user(
-        db,
-        email=payload.actor_email,
-        full_name="Council Clerk",
-        role=UserRole.CLERK,
+        db, email=payload.actor_email, full_name="Council Clerk", role=UserRole.CLERK
     )
     _append_audit_log(
         db,
@@ -580,77 +573,108 @@ def update_invoice_fields(
         entity_id=invoice.id,
         action="INVOICE_CORRECTED",
         actor_user_id=actor.id,
-        before_data=before_snapshot,
-        after_data={
-            "invoice_number": invoice.invoice_number,
-            "currency": invoice.currency,
-            "subtotal": str(invoice.subtotal),
-            "tax_amount": str(invoice.tax_amount),
-            "total_amount": str(invoice.total_amount),
-            "verification_status": invoice.verification_status.value,
-        },
+        before_data=before,
+        after_data=_snapshot(invoice),
         reason=payload.reason,
     )
     db.commit()
+    return get_invoice_detail(db, invoice_id)
 
-    reloaded = _load_invoice_with_relations(db, invoice.id)
-    assert reloaded is not None
-    return _build_invoice_detail(reloaded, verification.reasons)
+
+def _check_can_approve(
+    db: Session, invoice: Invoice, reviewer: User, comments: str | None, settings: Settings
+) -> None:
+    """Raise unless this person may approve this invoice right now."""
+    corrected_by_reviewer = db.scalar(
+        select(AuditLog.id)
+        .where(
+            AuditLog.entity_type == "invoice",
+            AuditLog.entity_id == invoice.id,
+            AuditLog.action == "INVOICE_CORRECTED",
+            AuditLog.actor_user_id == reviewer.id,
+        )
+        .limit(1)
+    )
+    if corrected_by_reviewer:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            detail="Maker-checker policy prevents a user from approving their own correction.",
+        )
+
+    # Check again now: a copy may have been approved since this invoice was last checked.
+    result = _evaluate(db, invoice, settings)
+    if result.verification_status == InvoiceVerificationStatus.INVALID:
+        problems = " ".join(r.message for r in result.reasons if r.severity == "error")
+        db.commit()  # Keep the refreshed findings.
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, detail=f"This invoice cannot be approved. {problems}"
+        )
+    if result.verification_status == InvoiceVerificationStatus.NEEDS_REVIEW and not comments:
+        db.commit()
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            detail="This invoice has open warnings. Add a comment that says how you resolved them.",
+        )
 
 
 def submit_invoice_review(
-    db: Session,
-    invoice_id: uuid.UUID,
-    payload: InvoiceReviewCreate,
+    db: Session, invoice_id: uuid.UUID, payload: InvoiceReviewCreate, settings: Settings
 ) -> InvoiceReviewRead:
-    """Record a human review decision and update invoice lifecycle status."""
-    invoice = db.scalar(select(Invoice).where(Invoice.id == invoice_id))
-    if invoice is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Invoice not found.",
-        )
-
-    reviewer = _get_or_create_user(
-        db,
-        email=payload.reviewer_email,
-        full_name=payload.reviewer_name,
-        role=UserRole.SUPERVISOR,
+    """Record a person's decision and move the invoice on."""
+    _lock_invoice_decisions(db)
+    invoice = _get_invoice_or_404(db, invoice_id)
+    previous = invoice.lifecycle_status
+    reopening = (
+        previous == InvoiceLifecycleStatus.APPROVED
+        and payload.decision == ReviewDecision.RETURNED_FOR_CORRECTION
     )
-
-    # Maker-checker safeguard: prevent the user who made the last material correction
-    # from approving the same invoice.
-    if payload.decision == ReviewDecision.APPROVED:
-        last_correction = db.scalar(
-            select(AuditLog)
-            .where(
-                AuditLog.entity_type == "invoice",
-                AuditLog.entity_id == invoice.id,
-                AuditLog.action == "INVOICE_CORRECTED",
-            )
-            .order_by(desc(AuditLog.created_at))
+    if previous != InvoiceLifecycleStatus.IN_REVIEW and not reopening:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, detail=f"This invoice is already {previous.value}."
         )
-        if last_correction and last_correction.actor_user_id == reviewer.id:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Maker-checker policy prevents a user from approving their own correction.",
-            )
+
+    comments = (payload.comments or "").strip() or None
+    reviewer = _get_or_create_user(
+        db, email=payload.reviewer_email, full_name=payload.reviewer_name, role=UserRole.SUPERVISOR
+    )
+    if payload.decision == ReviewDecision.APPROVED:
+        _check_can_approve(db, invoice, reviewer, comments, settings)
+    related = find_related(db, invoice)
 
     review = InvoiceReview(
         invoice_id=invoice.id,
         reviewer_user_id=reviewer.id,
         decision=payload.decision,
-        comments=payload.comments,
+        comments=comments,
     )
     db.add(review)
+    invoice.lifecycle_status = {
+        ReviewDecision.APPROVED: InvoiceLifecycleStatus.APPROVED,
+        ReviewDecision.REJECTED: InvoiceLifecycleStatus.VOID,
+        ReviewDecision.RETURNED_FOR_CORRECTION: InvoiceLifecycleStatus.IN_REVIEW,
+    }[payload.decision]
+    db.flush()
 
-    previous_lifecycle = invoice.lifecycle_status
     if payload.decision == ReviewDecision.APPROVED:
-        invoice.lifecycle_status = InvoiceLifecycleStatus.APPROVED
-    elif payload.decision == ReviewDecision.REJECTED:
-        invoice.lifecycle_status = InvoiceLifecycleStatus.VOID
-    elif payload.decision == ReviewDecision.RETURNED_FOR_CORRECTION:
-        invoice.lifecycle_status = InvoiceLifecycleStatus.IN_REVIEW
+        # Only one version of an invoice may stay payable.
+        for other in related:
+            if (
+                other.invoice_group_id == invoice.invoice_group_id
+                and other.lifecycle_status
+                in (InvoiceLifecycleStatus.IN_REVIEW, InvoiceLifecycleStatus.APPROVED)
+            ):
+                _append_audit_log(
+                    db,
+                    entity_type="invoice",
+                    entity_id=other.id,
+                    action="INVOICE_SUPERSEDED",
+                    actor_user_id=reviewer.id,
+                    before_data={"lifecycle_status": other.lifecycle_status.value},
+                    after_data={"superseded_by": str(invoice.id)},
+                )
+                other.lifecycle_status = InvoiceLifecycleStatus.SUPERSEDED
+        db.flush()
+    _reevaluate_open(db, related, settings)
 
     _append_audit_log(
         db,
@@ -658,12 +682,12 @@ def submit_invoice_review(
         entity_id=invoice.id,
         action="INVOICE_REVIEWED",
         actor_user_id=reviewer.id,
-        before_data={"lifecycle_status": previous_lifecycle.value},
+        before_data={"lifecycle_status": previous.value},
         after_data={
             "decision": payload.decision.value,
             "lifecycle_status": invoice.lifecycle_status.value,
         },
-        reason=payload.comments,
+        reason=comments,
     )
     db.commit()
     db.refresh(review)

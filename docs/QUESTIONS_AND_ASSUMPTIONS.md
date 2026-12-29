@@ -104,17 +104,36 @@
 
 ---
 
-## 3. MVP Implementation Assumptions & Open Stakeholder Questions
+## 3. What was built, and questions still open
 
-### MVP Assumptions (Not Council-Confirmed Facts)
-- **Text-based PDFs in MVP:** Scanned/image PDFs return `SCANNED_OR_EMPTY_PDF` until OpenOCR is integrated.
-- **Arithmetic Tolerance:** Rounding tolerance of `±0.01` (`Decimal("0.01")`).
-- **Demo Identity:** Reviewer/clerk emails are supplied in the MVP UI pending full JWT/SSO integration.
-- **Protected Banking Data:** `suppliers.approved_bank_details` remains empty/unused in the MVP until envelope encryption is implemented.
+### How the answers above compare with what was built
 
-### Open Questions for Real Council Validation
-1. What is the council's exact retention period for quarantined duplicate PDFs (`invoice_intakes`) and raw uploaded files?
-2. Which ERP/accounting CSV column schema is required for `invoice_exports`?
-3. Should invoices from unregistered suppliers be auto-routed to procurement onboarding or held in `needs_review`?
-4. What threshold/tolerance (if any) is acceptable for multi-currency or tax-rounding variances?
-5. Which identity provider (e.g., Entra ID / Google Workspace / Neon Auth) will govern `clerk`, `supervisor`, and `finance_manager` roles in production?
+The answers describe the full product. This version covers part of it.
+
+| Topic | In this version |
+|---|---|
+| Digital PDFs, scans, PNG and JPEG images | Built |
+| Duplicates, revisions, supplier and bank checks | Built |
+| Correction, independent review, audit log | Built, but without login, so identities are not verified |
+| Language model as a second reader | Optional, off by default, not tested with a real model |
+| Two approvers for high-value invoices | Not built |
+| Bulk upload, CSV export, reports, aging | Not built |
+
+### Assumptions
+
+- Amounts may differ by up to 0.01 because of rounding.
+- Same supplier, number and total means the same bill. Same supplier and number with a different total means a revision.
+- A bill that matches one already approved is blocked. Any other likely match needs a person to decide.
+- An invoice from an unknown supplier needs review. It never creates a supplier.
+- A currency is recorded only if the invoice states it. A plain `$` is not enough.
+- An OCR confidence below 95% means the scan needs a closer look. This limit comes from very few test images and should be tuned on real ones.
+
+### Questions for a real council
+
+1. How exactly did the double payment happen: same file, new scan, or different number?
+2. Can we have about 50 anonymised invoices from your most common suppliers?
+3. Which file format does the finance system import?
+4. Above what amount are two approvers required?
+5. How long must uploaded files and rejected copies be kept?
+6. Which sign-in system do staff use?
+7. What rounding difference is acceptable?

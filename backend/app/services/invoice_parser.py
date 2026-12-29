@@ -1,4 +1,4 @@
-"""Deterministic structured invoice parser (never invents missing values)."""
+"""Deterministic invoice parser. A value that cannot be read stays None; it is never guessed."""
 
 import re
 from datetime import date, datetime
@@ -6,282 +6,462 @@ from decimal import Decimal, InvalidOperation
 
 from app.schemas.invoice import ExtractedInvoiceData, InvoiceLineItemInput
 
-_DATE_FORMATS = (
-    "%Y-%m-%d",
-    "%d/%m/%Y",
-    "%d-%m-%Y",
-    "%Y/%m/%d",
-    "%d %B %Y",
-    "%d %b %Y",
+# --- Numbers -----------------------------------------------------------------
+
+_CODES = "INR|AUD|USD|GBP|EUR|NZD|CAD"
+_NUMBER = r"\d[\d,.]*\d|\d"
+_MONEY_AT_END = re.compile(
+    rf"(?P<neg>[-(]\s*)?(?:(?:{_CODES}|Rs\.?|(?:A|AU|US|NZ|C)?\$|₹|£|€)\s*)?(?P<neg2>-\s*)?"
+    rf"(?P<num>{_NUMBER})\s*\)?\s*(?:{_CODES}|CR)?\s*$",
+    re.IGNORECASE,
 )
-_CURRENCY_RE = re.compile(r"\b(INR|AUD|USD|GBP|EUR|NZD|CAD)\b", re.IGNORECASE)
-_DECIMAL_RE = re.compile(r"[-+]?(?:INR|AUD|USD|GBP|EUR|NZD|CAD|\$|₹)?\s*([0-9][0-9,]*\.?[0-9]*)", re.I)
 
 
-def _parse_decimal(raw: str | None) -> Decimal | None:
-    """Parse a currency/number string into Decimal without using floats."""
-    if not raw:
-        return None
-    match = _DECIMAL_RE.search(raw.strip())
-    if not match:
-        return None
-    cleaned = match.group(1).replace(",", "")
+def _to_decimal(number: str) -> Decimal | None:
+    """Convert '1,234.50' or European '1.234,50' to Decimal."""
+    if re.fullmatch(r"\d{1,3}(?:\.\d{3})+,\d{2}|\d+,\d{2}", number):
+        number = number.replace(".", "").replace(",", ".")
     try:
-        return Decimal(cleaned)
+        return Decimal(number.replace(",", ""))
     except InvalidOperation:
         return None
 
 
-def _parse_date(raw: str | None) -> date | None:
-    """Parse a date string using supported deterministic formats."""
-    if not raw:
+def _parse_decimal(raw: str | None) -> Decimal | None:
+    """Read the first number in a cell, e.g. '20 reams' -> 20, '-$5.00' -> -5.00."""
+    match = re.search(_NUMBER, raw or "")
+    if not match:
         return None
-    cleaned = raw.strip()
-    for fmt in _DATE_FORMATS:
+    value = _to_decimal(match.group(0))
+    prefix = raw[: match.start()]
+    return -value if value is not None and ("-" in prefix or "(" in prefix) else value
+
+
+def _money_at_end(line: str) -> Decimal | None:
+    """Read an amount that ends the line. '9%' is a rate, not an amount."""
+    match = _MONEY_AT_END.search(line.strip())
+    if not match:
+        return None
+    value = _to_decimal(match.group("num"))
+    negative = match.group("neg") or match.group("neg2")
+    return -value if value is not None and negative else value
+
+
+def _is_amount_only(line: str) -> bool:
+    """True for a line holding just an amount. Bare integers may be row numbers or quantities."""
+    match = _MONEY_AT_END.match(line.strip())
+    return bool(match) and bool(re.search(r"[.,$₹£€]|[A-Za-z]{2}", line))
+
+
+# --- Dates -------------------------------------------------------------------
+
+_MONTH = r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?"
+_DATE_RE = re.compile(
+    rf"\b(?:\d{{4}}[-/]\d{{1,2}}[-/]\d{{1,2}}|\d{{1,2}}[-/.]\d{{1,2}}[-/.]\d{{2,4}}"
+    rf"|\d{{1,2}}(?:st|nd|rd|th)?[ -]{_MONTH},?[ -]\d{{2,4}}|{_MONTH} \d{{1,2}}(?:st|nd|rd|th)?,? \d{{4}})\b",
+    re.IGNORECASE,
+)
+
+
+def _parse_date(raw: str | None) -> date | None:
+    """Parse the first date in the text. Numeric dates are day-first."""
+    match = _DATE_RE.search(raw or "")
+    if not match:
+        return None
+    cleaned = re.sub(r"(?<=\d)(?:st|nd|rd|th)\b", "", match.group(0), flags=re.I)
+    cleaned = re.sub(r"[-/., ]+", " ", cleaned).strip()
+    # Shorten month names to three letters ("Sept" and "December" both work).
+    cleaned = re.sub(r"([A-Za-z]{3})[a-z]*", r"\1", cleaned)
+    for fmt in ("%Y %m %d", "%d %m %Y", "%d %m %y", "%d %b %Y", "%d %b %y", "%b %d %Y"):
         try:
             return datetime.strptime(cleaned, fmt).date()
         except ValueError:
             continue
-    # Try first token for single-token formats with trailing text
-    first_token = cleaned.split()[0]
-    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%Y/%m/%d"):
-        try:
-            return datetime.strptime(first_token, fmt).date()
-        except ValueError:
+    return None
+
+
+# --- Labelled values ---------------------------------------------------------
+
+_LABEL_WORDS = re.compile(
+    r"^(?:invoice\s*(?:number|no|date|#)|due date|date|purchase order|po number|payment terms|"
+    r"currency|sub\s*-?total|grand total|total|bill to|ship to|tax|gst|vat|amount due|terms)\b[\s.:#]*",
+    re.IGNORECASE,
+)
+
+
+def _pair_stacked_labels(lines: list[str]) -> list[str]:
+    """Turn 'label, label, value, value' (common in OCR output) into 'label: value' lines."""
+    result: list[str] = []
+    i = 0
+    while i < len(lines):
+        count = 0
+        while i + count < len(lines) and _LABEL_WORDS.fullmatch(lines[i + count]):
+            count += 1
+        values = lines[i + count : i + 2 * count]
+        if count >= 2 and len(values) == count and not any(_LABEL_WORDS.match(v) for v in values):
+            result.extend(f"{lines[i + k]}: {values[k]}" for k in range(count))
+            i += 2 * count
+        else:
+            result.append(lines[i])
+            i += 1
+    return result
+
+
+def _values_after(lines: list[str], label: str) -> list[str]:
+    """Return text after a label at line start, on the same line or the next one."""
+    found: list[str] = []
+    pattern = re.compile(rf"^(?:{label})(?![A-Za-z])\s*[.:#\-]*\s*(.*)$", re.IGNORECASE)
+    for i, line in enumerate(lines):
+        match = pattern.match(line)
+        if not match:
             continue
+        value = match.group(1).strip()
+        if not value and i + 1 < len(lines) and not _LABEL_WORDS.match(lines[i + 1]):
+            value = lines[i + 1]
+        if value and not _LABEL_WORDS.fullmatch(value):
+            found.append(value)
+    return found
+
+
+def _first(values: list[str]) -> str | None:
+    return values[0] if values else None
+
+
+def _extract_invoice_number(lines: list[str]) -> str | None:
+    label = r"(?:tax\s+)?(?:invoice|inv|credit note)\s*(?:number|num|no|#|id|ref(?:erence)?)|bill no"
+    for value in _values_after(lines, label):
+        token = re.split(r"\s{2,}|\s+(?=(?:date|dated|due)\b)|\|", value, flags=re.I)[0].strip()
+        if re.search(r"\d", token) and len(token) <= 40 and not _DATE_RE.fullmatch(token):
+            return token
+    # Card layouts read the labels first and the values later.
+    text = "\n".join(lines)
+    if re.search(r"invoice\s+(?:number|no)", text, re.I):
+        codes = set(re.findall(r"\b[A-Z]{2,5}-\d{4}-\d{2,6}\b", text))
+        if len(codes) == 1:
+            return codes.pop()
     return None
 
 
-_KNOWN_HEADERS = {
-    "INVOICE NUMBER",
-    "INVOICE DATE",
-    "DUE DATE",
-    "PURCHASE ORDER",
-    "PAYMENT TERMS",
-    "CURRENCY",
-    "SUBTOTAL",
-    "GRAND TOTAL",
-}
-
-
-def _extract_labeled_value(text: str, labels: tuple[str, ...]) -> str | None:
-    """Extract a value on the same line OR on the immediately following line."""
-    joined = "|".join(re.escape(lbl) for lbl in labels)
-    # Same-line match first (require :/#/- or whitespace followed by non-header value)
-    same_line = re.compile(
-        rf"^(?:{joined})\s*[:#\-]?\s+(.+)$",
-        re.IGNORECASE | re.MULTILINE,
+def _extract_dates(lines: list[str]) -> tuple[date | None, date | None]:
+    issued = next(
+        filter(None, map(_parse_date, _values_after(
+            lines, r"(?:invoice|issue|tax|bill)\s+date|date\s+of\s+issue|date issued|dated?|issued"
+        ))),
+        None,
     )
-    match = same_line.search(text)
-    if match:
-        val = match.group(1).strip()
-        if val and val.upper() not in _KNOWN_HEADERS and not any(
-            val.upper().startswith(h) for h in _KNOWN_HEADERS
+    due = next(
+        filter(None, map(_parse_date, _values_after(
+            lines, r"(?:payment\s+)?due(?:\s+(?:date|by|on))?|payment\s+due|pay\s+by"
+        ))),
+        None,
+    )
+    if issued is None and due is None:
+        # Both labels in one block, then both dates: only safe with exactly two dates in order.
+        text = "\n".join(lines)
+        dates = [_parse_date(m.group(0)) for m in _DATE_RE.finditer(text)]
+        if (
+            re.search(r"invoice\s+date", text, re.I)
+            and re.search(r"due\s+date", text, re.I)
+            and len(dates) == 2
+            and None not in dates
+            and dates[0] <= dates[1]
         ):
-            return val
-
-    # Next-line match (common in stacked card layouts like INVOICE NUMBER\nNS-2026-014)
-    next_line = re.compile(
-        rf"^(?:{joined})\s*[:#\-]?\s*\r?\n\s*([^\r\n]+)$",
-        re.IGNORECASE | re.MULTILINE,
-    )
-    match2 = next_line.search(text)
-    if match2:
-        val = match2.group(1).strip()
-        if val and val.upper() not in _KNOWN_HEADERS:
-            return val
-    return None
+            return dates[0], dates[1]
+    return issued, due
 
 
-def _extract_gstin_or_tax_id(text: str) -> str | None:
-    """Extract tax registration / GSTIN value, stripping parenthetical notes."""
-    raw = _extract_labeled_value(
-        text, ("GSTIN", "Tax Registration Number", "Tax ID", "ABN", "VAT", "GST")
-    )
-    if not raw:
-        return None
-    # Strip trailing parenthetical notes like "(synthetic test identifier)"
-    cleaned = re.sub(r"\s*\([^)]*\)\s*$", "", raw).strip()
-    return cleaned or None
+_COMPANY_END = re.compile(
+    r"\b(?:LTD|LIMITED|INC|INCORPORATED|PTY|LLC|LLP|PLC|CORP|CORPORATION|CO|COMPANY|GMBH)\.?$", re.I
+)
 
 
-def _extract_vendor_name(text: str) -> str | None:
-    """Extract supplier/vendor name from explicit labels or header/signature lines."""
-    for lbl in ("Vendor Name", "Supplier Name", "Vendor", "Supplier", "From"):
-        m = re.search(
-            rf"^{re.escape(lbl)}\s*[:#\-]\s*(.+)$",
-            text,
-            re.IGNORECASE | re.MULTILINE,
+def _extract_vendor_name(lines: list[str]) -> str | None:
+    for i, line in enumerate(lines):
+        match = re.match(
+            r"^(?:vendor name|supplier name|vendor|supplier|from|seller)\s*[:#]\s*(.*)$", line, re.I
         )
-        if m and m.group(1).strip():
-            return m.group(1).strip()
+        if match:
+            value = match.group(1).strip() or (lines[i + 1] if i + 1 < len(lines) else "")
+            if value:
+                return value
 
-    # Fallback: first line if it looks like a company name (contains Ltd/Inc/Pty/LLC/Co)
-    for line in text.splitlines()[:5]:
-        s = line.strip()
-        if re.search(r"\b(?:LTD|LIMITED|INC|PTY|LLC|CORP|CO)\b\.?$", s, re.I):
-            return s
+    for i, line in enumerate(lines[:12]):
+        if re.match(r"^(?:bill|ship|sold|invoice)(?:ed)?\s+to\b|^customer|^client|^attention", line, re.I):
+            break  # Names after this belong to the buyer.
+        candidate = re.split(r"\s+(?:ABN|GSTIN|VAT)\b", line)[0].strip()
+        if _COMPANY_END.search(candidate):
+            return candidate
 
-    # Look for "For <COMPANY NAME>" signature line
-    for_match = re.search(r"^For\s+([A-Z][A-Za-z0-9 &.,\-]+)$", text, re.MULTILINE)
-    if for_match:
-        return for_match.group(1).strip()
-
+    for line in lines:
+        match = re.match(r"^For\s+([A-Z][A-Za-z0-9 &.,\-]+)$", line)
+        if match and _COMPANY_END.search(match.group(1)):
+            return match.group(1).strip()
     return None
 
 
-def _extract_tax_amount(text: str) -> Decimal | None:
-    """Extract total tax, summing CGST + SGST lines if present."""
-    cgst = _parse_decimal(_extract_labeled_value(text, ("CGST @ 9%", "CGST")))
-    sgst = _parse_decimal(_extract_labeled_value(text, ("SGST @ 9%", "SGST")))
-    if cgst is not None and sgst is not None:
-        return cgst + sgst
-    if cgst is not None:
-        return cgst
-    if sgst is not None:
-        return sgst
+def _extract_tax_id(lines: list[str]) -> str | None:
+    text = "\n".join(lines)
+    match = re.search(
+        r"\b(?:GSTIN|ABN|Tax\s+Registration\s+(?:Number|No)|Tax\s+ID|"
+        r"(?:VAT|GST)\s*(?:Reg(?:istration)?)?\s*(?:Number|No|ID)?)\b"
+        r"[ .:#]*([A-Z0-9][A-Z0-9 \-]{6,24})",
+        text,
+    )
+    if not match:
+        return None
+    value = re.split(r"\s{2,}", match.group(1))[0].strip(" -")
+    return value if len(re.findall(r"\d", value)) >= 5 else None
 
-    return _parse_decimal(
-        _extract_labeled_value(text, ("Tax Amount", "Total Tax", "Tax", "GST", "VAT"))
+
+def _extract_currency(lines: list[str]) -> str | None:
+    text = "\n".join(lines)
+    labelled = re.search(rf"\b({_CODES})\b", _first(_values_after(lines, "currency")) or "", re.I)
+    if labelled:
+        return labelled.group(1).upper()
+    found = set(re.findall(rf"\b(?:{_CODES})\b", text))
+    for symbol, code in (
+        (r"₹", "INR"), (r"£", "GBP"), (r"€", "EUR"),
+        (r"\bAU?\$", "AUD"), (r"\bUS\$", "USD"), (r"\bNZ\$", "NZD"),
+    ):
+        if re.search(symbol, text):
+            found.add(code)
+    # A bare "$" could be several currencies, and two codes are ambiguous: leave both to a person.
+    return found.pop() if len(found) == 1 else None
+
+
+_SUBTOTAL = re.compile(
+    r"^(?:sub\s*-?\s*total|net\s+(?:amount|total)|taxable\s+(?:value|amount)|amount\s+before\s+tax|"
+    r"total\s*\(?\s*(?:ex|excl|excluding|before|net of)\b)", re.I
+)
+_TAX_TOTAL = re.compile(r"^(?:total\s+(?:tax|gst|vat)|tax\s+(?:amount|total))\b", re.I)
+_TAX = re.compile(
+    r"^(?:cgst|sgst|igst|gst|vat|sales\s+tax|tax)\b(?!\s*(?:invoice|id|reg|no|number|date))", re.I
+)
+_TOTAL_STRONG = re.compile(
+    r"^(?:grand\s+total|(?:total\s+)?(?:amount|balance)\s+(?:due|payable)|total\s+(?:due|payable)|"
+    r"invoice\s+total|total\s+amount|total\s*\(?\s*(?:inc|incl|including)\b)", re.I
+)
+_TOTAL = re.compile(r"^total\b", re.I)
+
+
+def _extract_amounts(lines: list[str]) -> tuple[Decimal | None, Decimal | None, Decimal | None]:
+    """Return (subtotal, tax, total) from labelled summary lines."""
+    subtotal = tax_total = strong = weak = None
+    tax_parts: dict[str, Decimal] = {}
+    for i, line in enumerate(lines):
+        kind = next(
+            (k for k, rx in (
+                ("sub", _SUBTOTAL), ("tax_total", _TAX_TOTAL), ("tax", _TAX),
+                ("strong", _TOTAL_STRONG), ("weak", _TOTAL),
+            ) if rx.match(line)),
+            None,
+        )
+        if kind is None:
+            continue
+        value = _money_at_end(line)
+        if value is None and i + 1 < len(lines) and _is_amount_only(lines[i + 1]):
+            value = _money_at_end(lines[i + 1])
+        if value is None:
+            continue
+        if kind == "sub":
+            subtotal = value if subtotal is None else subtotal
+        elif kind == "tax_total":
+            tax_total = value if tax_total is None else tax_total
+        elif kind == "tax":
+            # Keyed by label so that CGST + SGST add up but a repeated line does not.
+            tax_parts.setdefault(re.sub(r"[^a-z%]|(?<=\d)\s", "", line.lower()) + _rate(line), value)
+        elif kind == "strong":
+            strong = value  # The last one wins: running totals come before the final total.
+        else:
+            weak = value
+    tax = tax_total if tax_total is not None else (sum(tax_parts.values()) if tax_parts else None)
+    return subtotal, tax, strong if strong is not None else weak
+
+
+def _rate(line: str) -> str:
+    match = re.search(r"(\d+(?:\.\d+)?)\s*%", line)
+    return match.group(1) if match else ""
+
+
+def _extract_bank(text: str) -> tuple[str | None, str | None]:
+    """Return (account, routing code) as printed. Used only for a keyed-hash comparison."""
+    account = None
+    for match in re.finditer(
+        r"\b(?:IBAN|(?:bank\s+)?(?:account|acct|a/c)(?:\s*(?:number|no))?)\b[ .:#]*([0-9A-Zx*][0-9A-Zx* \-]{3,40})",
+        text, re.IGNORECASE,
+    ):
+        value = re.split(r"\b(?:BSB|IFSC|SWIFT|BIC|SORT)\b", match.group(1), flags=re.I)[0]
+        cleaned = re.sub(r"[^0-9A-Z]|X", "", value.upper())
+        if len(re.findall(r"\d", cleaned)) >= 4:
+            account = cleaned
+            break
+    routing = re.search(
+        r"\b(?:IFSC|BSB|SWIFT|BIC|sort\s+code)(?:\s+code)?\b[ .:#]*([0-9A-Z][0-9A-Z \-]{4,12})", text, re.I
+    )
+    code = None
+    if routing:
+        value = re.split(r"\s{2,}|\s+(?=A(?:CC|/C))", routing.group(1), flags=re.I)[0]
+        code = re.sub(r"[^0-9A-Z]", "", value.upper())
+    return account, code
+
+
+# --- Line items --------------------------------------------------------------
+
+def _item(desc: str, qty, price, tax, total) -> InvoiceLineItemInput | None:
+    values = [_parse_decimal(v) for v in (qty, price, total)]
+    tax_value = _parse_decimal(tax) if tax is not None else Decimal("0.00")
+    if not desc or None in values or tax_value is None or not re.search(r"[A-Za-z]", desc):
+        return None
+    if _SUBTOTAL.match(desc) or _TOTAL.match(desc):
+        return None
+    return InvoiceLineItemInput(
+        description=" ".join(desc.split()),
+        quantity=values[0], unit_price=values[1], tax_amount=tax_value, line_total=values[2],
     )
 
 
-def _extract_line_items_from_tables(
-    tables: list[list[list[str]]],
-) -> list[InvoiceLineItemInput]:
-    """Extract line items from structured tables (PyMuPDF or pdfplumber)."""
+def _header_columns(cells: list[str]) -> dict[str, int] | None:
+    """Map a table header row to column positions, or None if it is not a line-item header."""
+    columns: dict[str, int] = {}
+    for i, cell in enumerate(cells):
+        name = " ".join(cell.lower().split())
+        if re.search(r"description|item|service|particulars|details", name) and "desc" not in columns:
+            columns["desc"] = i
+        elif re.search(r"qty|quantity|hours|units", name) and "qty" not in columns:
+            columns["qty"] = i
+        elif re.search(r"price|rate|cost", name) and "%" not in name and "price" not in columns:
+            columns["price"] = i
+        elif re.search(r"total|amount", name) and "tax" not in name:
+            columns["total"] = i
+        elif re.search(r"^(?:tax|gst|vat)\b", name) and "%" not in name:
+            columns["tax"] = i
+    return columns if {"desc", "qty", "price", "total"} <= columns.keys() else None
+
+
+def _items_from_tables(tables: list[list[list[str]]]) -> list[InvoiceLineItemInput]:
     items: list[InvoiceLineItemInput] = []
     for table in tables:
+        columns: dict[str, int] | None = None
+        width = 0
         for row in table:
-            cells = [c.strip() for c in row if c is not None]
-            if len(cells) < 4:
+            cells = [(c or "").strip() for c in row]
+            header = _header_columns(cells)
+            if header:
+                columns, width = header, len(cells)
                 continue
-            joined_lower = " ".join(cells).lower()
-            if "description" in joined_lower and ("qty" in joined_lower or "unit price" in joined_lower):
-                continue
-
-            # Format A: [#, Description, HSN/SAC, Qty, Unit Price, Line Total]
-            if len(cells) >= 6 and cells[0].isdigit():
-                desc = cells[1]
-                qty = _parse_decimal(cells[3])
-                unit_price = _parse_decimal(cells[4])
-                line_total = _parse_decimal(cells[5])
-                if desc and None not in (qty, unit_price, line_total):
-                    items.append(
-                        InvoiceLineItemInput(
-                            description=desc,
-                            quantity=qty,
-                            unit_price=unit_price,
-                            tax_amount=Decimal("0.00"),
-                            line_total=line_total,
-                        )
-                    )
-                    continue
-
-            # Format B: [Description, Qty, Unit Price, Tax, Line Total]
-            if len(cells) == 5:
-                desc = cells[0]
-                qty = _parse_decimal(cells[1])
-                unit_price = _parse_decimal(cells[2])
-                tax_amt = _parse_decimal(cells[3])
-                line_total = _parse_decimal(cells[4])
-                if desc and None not in (qty, unit_price, tax_amt, line_total):
-                    items.append(
-                        InvoiceLineItemInput(
-                            description=desc,
-                            quantity=qty,
-                            unit_price=unit_price,
-                            tax_amount=tax_amt,
-                            line_total=line_total,
-                        )
-                    )
+            item = None
+            if columns and len(cells) == width:
+                tax = cells[columns["tax"]] if "tax" in columns else None
+                item = _item(cells[columns["desc"]], cells[columns["qty"]],
+                             cells[columns["price"]], tax, cells[columns["total"]])
+            elif len(cells) == 6 and cells[0].isdigit():
+                # [#, Description, HSN/SAC, Qty, Unit Price, Line Total]
+                item = _item(cells[1], cells[3], cells[4], None, cells[5])
+            elif len(cells) == 5:
+                # [Description, Qty, Unit Price, Tax, Line Total]
+                item = _item(cells[0], cells[1], cells[2], cells[3], cells[4])
+            if item:
+                items.append(item)
     return items
 
 
-def _extract_line_items(
-    text: str,
-    tables: list[list[list[str]]] | None = None,
-) -> list[InvoiceLineItemInput]:
-    """Extract line items from structured tables or text patterns."""
-    if tables:
-        table_items = _extract_line_items_from_tables(tables)
-        if table_items:
-            return table_items
+_OTHER_HEADER = re.compile(r"#|no\.?|s\.?\s*no\.?|code|sku|hsn.*|sac", re.I)
 
-    items: list[InvoiceLineItemInput] = []
-    # Pattern 1: Pipe-delimited: Description | Qty | Unit Price | Tax | Line Total
-    pipe_re = re.compile(
-        r"^\s*([^|\n]+?)\s*\|\s*([0-9.,]+)\s*\|\s*\$?([0-9.,]+)\s*\|\s*\$?([0-9.,]+)\s*\|\s*\$?([0-9.,]+)\s*$",
-        re.MULTILINE,
-    )
-    for m in pipe_re.finditer(text):
-        desc = m.group(1).strip()
-        if desc.lower() in {"description", "item", "service"}:
-            continue
-        qty = _parse_decimal(m.group(2))
-        unit_price = _parse_decimal(m.group(3))
-        tax_amt = _parse_decimal(m.group(4))
-        line_total = _parse_decimal(m.group(5))
-        if None not in (qty, unit_price, tax_amt, line_total):
-            items.append(
-                InvoiceLineItemInput(
-                    description=desc,
-                    quantity=qty,
-                    unit_price=unit_price,
-                    tax_amount=tax_amt,
-                    line_total=line_total,
+
+def _items_from_stacked_cells(lines: list[str]) -> list[InvoiceLineItemInput]:
+    """Read a table that arrives as one cell per line, header cells first."""
+    for start in range(len(lines)):
+        for width in range(8, 3, -1):
+            header = lines[start : start + width]
+            columns = _header_columns(header)
+            if (
+                columns is None
+                or len(header) < width
+                or any(
+                    i not in columns.values() and not _OTHER_HEADER.fullmatch(cell)
+                    for i, cell in enumerate(header)
                 )
-            )
-    if items:
-        return items
+            ):
+                continue
+            items = []
+            for pos in range(start + width, len(lines) - width + 1, width):
+                row = lines[pos : pos + width]
+                if any(_SUBTOTAL.match(c) or _TAX.match(c) or _TOTAL.match(c) for c in row):
+                    break  # The summary under the table starts here.
+                tax = row[columns["tax"]] if "tax" in columns else None
+                item = _item(row[columns["desc"]], row[columns["qty"]],
+                             row[columns["price"]], tax, row[columns["total"]])
+                if item is None:
+                    break
+                items.append(item)
+            if items:
+                return items
+    return []
 
-    # Pattern 2: Numbered invoice row:
-    # 1 A4 Copier Paper - 75 GSM, 500 sheets per ream 4802 20 reams 285.00 5,700.00
-    numbered_re = re.compile(
-        r"^\s*\d+\s+(.+?)\s+\d{4,8}\s+([0-9.,]+)\s*(?:reams|units|pcs|ea|hrs)?\s+([0-9,]+\.[0-9]{2})\s+([0-9,]+\.[0-9]{2})\s*$",
-        re.IGNORECASE | re.MULTILINE,
+
+_NUM = r"\$?-?[0-9][0-9,]*(?:\.[0-9]+)?"
+_ROW_PATTERNS = (
+    # Description | Qty | Unit Price | Tax | Line Total
+    re.compile(rf"^([^|]+?)\s*\|\s*({_NUM})\s*\|\s*({_NUM})\s*\|\s*({_NUM})\s*\|\s*({_NUM})$"),
+    # 1 A4 Copier Paper 4802 20 reams 285.00 5,700.00  (number, description, HSN code, ...)
+    re.compile(r"^\d+\s+(.+?)\s+\d{4,8}\s+([0-9.,]+)\s*[a-z]*\s+([0-9,]+\.\d{2})()\s+([0-9,]+\.\d{2})$", re.I),
+    # Description   Qty   Unit Price   Tax   Total
+    re.compile(rf"^([A-Za-z].{{2,}}?)\s+(\d+(?:\.\d+)?)\s+\$?([0-9,]+\.\d{{2}})\s+\$?([0-9,]+\.\d{{2}})\s+\$?([0-9,]+\.\d{{2}})$"),
+    # Description   Qty   Unit Price   Total
+    re.compile(rf"^([A-Za-z].{{2,}}?)\s+(\d+(?:\.\d+)?)\s+\$?([0-9,]+\.\d{{2}})()\s+\$?([0-9,]+\.\d{{2}})$"),
+)
+
+
+def _items_from_text(lines: list[str]) -> list[InvoiceLineItemInput]:
+    for pattern in _ROW_PATTERNS:
+        items = []
+        for line in lines:
+            match = pattern.match(line)
+            if match:
+                desc, qty, price, tax, total = match.groups()
+                item = _item(desc, qty, price, tax or None, total)
+                if item:
+                    items.append(item)
+        if items:
+            return items
+    return _items_from_stacked_cells(lines)
+
+
+# --- Entry point -------------------------------------------------------------
+
+def _parse_one(text: str) -> ExtractedInvoiceData:
+    # Side-by-side labels ("Invoice No. 12   Date 3 Dec") become separate lines.
+    split = re.sub(
+        r"(?:\s{2,}|\s*\|\s*|\s)(?=(?:invoice\s+(?:no|number|date)|due\s+date|dated?|ABN|GSTIN|currency)\b\s*[:.#]?\s*[\dA-Z])",
+        "\n", text, flags=re.IGNORECASE,
     )
-    for m in numbered_re.finditer(text):
-        desc = m.group(1).strip()
-        qty = _parse_decimal(m.group(2))
-        unit_price = _parse_decimal(m.group(3))
-        line_total = _parse_decimal(m.group(4))
-        if None not in (qty, unit_price, line_total):
-            items.append(
-                InvoiceLineItemInput(
-                    description=desc,
-                    quantity=qty,
-                    unit_price=unit_price,
-                    tax_amount=Decimal("0.00"),
-                    line_total=line_total,
-                )
-            )
-    if items:
-        return items
-
-    # Pattern 3: Space/tab-separated: Description   Qty   UnitPrice   Tax   Total
-    space_re = re.compile(
-        r"^\s*([A-Za-z][A-Za-z0-9 ,./\-()]{2,}?)\s{2,}([0-9]+(?:\.[0-9]+)?)\s+\$?([0-9,]+\.[0-9]{2})\s+\$?([0-9,]+\.[0-9]{2})\s+\$?([0-9,]+\.[0-9]{2})\s*$",
-        re.MULTILINE,
+    lines = [" ".join(line.split()) for line in split.splitlines() if line.strip()]
+    raw_lines = _pair_stacked_labels(
+        [" ".join(line.split()) for line in text.splitlines() if line.strip()]
     )
-    for m in space_re.finditer(text):
-        desc = m.group(1).strip()
-        qty = _parse_decimal(m.group(2))
-        unit_price = _parse_decimal(m.group(3))
-        tax_amt = _parse_decimal(m.group(4))
-        line_total = _parse_decimal(m.group(5))
-        if None not in (qty, unit_price, tax_amt, line_total):
-            items.append(
-                InvoiceLineItemInput(
-                    description=desc,
-                    quantity=qty,
-                    unit_price=unit_price,
-                    tax_amount=tax_amt,
-                    line_total=line_total,
-                )
-            )
 
-    return items
+    issued, due = _extract_dates(raw_lines)
+    if issued is None or due is None:
+        issued2, due2 = _extract_dates(lines)
+        issued, due = issued or issued2, due or due2
+    subtotal, tax, total = _extract_amounts(raw_lines)
+    account, routing = _extract_bank(text)
+    return ExtractedInvoiceData(
+        vendor_name=_extract_vendor_name(raw_lines),
+        vendor_tax_id=_extract_tax_id(raw_lines),
+        supplier_code=_first(_values_after(raw_lines, r"(?:supplier|vendor)\s+(?:code|id)")),
+        invoice_number=_extract_invoice_number(raw_lines) or _extract_invoice_number(lines),
+        invoice_date=issued,
+        due_date=due,
+        currency=_extract_currency(raw_lines),
+        subtotal=subtotal,
+        tax_amount=tax,
+        total_amount=total,
+        line_items=_items_from_text(raw_lines),
+        bank_account=account,
+        bank_routing=routing,
+        is_credit_note=bool(re.search(r"\b(?:credit\s+(?:note|memo)|adjustment\s+note)\b", text, re.I)),
+    )
 
 
 def parse_invoice_text(
@@ -289,79 +469,19 @@ def parse_invoice_text(
     layout_hash: str | None = None,
     *,
     tables: list[list[list[str]]] | None = None,
+    row_text: str | None = None,
 ) -> ExtractedInvoiceData:
-    """Deterministically parse invoice fields from extracted PDF text/tables.
+    """Parse invoice fields.
 
-    Missing or ambiguous fields are left as None rather than guessed.
+    `text` follows the PDF's reading order. `row_text` lists the same words cell by cell, row by
+    row, and only fills fields the first pass could not read.
     """
-    notes: list[str] = []
-
-    vendor_name = _extract_vendor_name(text)
-    vendor_tax_id = _extract_gstin_or_tax_id(text)
-    supplier_code = _extract_labeled_value(
-        text, ("Supplier Code", "Vendor Code", "Supplier ID")
-    )
-    invoice_number = _extract_labeled_value(
-        text, ("Invoice Number", "Invoice No", "Invoice #", "Inv No")
-    )
-    if invoice_number is None and re.search(r"INVOICE\s+NUMBER", text, re.I):
-        m_inv = re.search(r"\b([A-Z]{2,5}-\d{4}-\d{2,6})\b", text)
-        if m_inv:
-            invoice_number = m_inv.group(1)
-
-    invoice_date = _parse_date(_extract_labeled_value(text, ("Invoice Date", "Date")))
-    due_date = _parse_date(_extract_labeled_value(text, ("Due Date", "Payment Due")))
-
-    # Fallback for multi-column card layouts where dates appear on a shared line or stacked block
-    if invoice_date is None or due_date is None:
-        long_dates = re.findall(
-            r"\b\d{1,2}\s+(?:January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{4}\b",
-            text,
-            re.IGNORECASE,
-        )
-        if invoice_date is None and len(long_dates) >= 1:
-            invoice_date = _parse_date(long_dates[0])
-        if due_date is None and len(long_dates) >= 2:
-            due_date = _parse_date(long_dates[1])
-    currency_raw = _extract_labeled_value(text, ("Currency",))
-
-    currency: str | None = None
-    if currency_raw:
-        m = _CURRENCY_RE.search(currency_raw)
-        if m:
-            currency = m.group(1).upper()
-    if currency is None:
-        m = _CURRENCY_RE.search(text)
-        if m:
-            currency = m.group(1).upper()
-    if currency is None and "₹" in text:
-        currency = "INR"
-
-    subtotal = _parse_decimal(_extract_labeled_value(text, ("Subtotal", "Sub Total")))
-    tax_amount = _extract_tax_amount(text)
-    total_amount = _parse_decimal(
-        _extract_labeled_value(
-            text, ("Grand Total", "Total Amount", "Amount Due", "Total Due", "Total")
-        )
-    )
-
-    line_items = _extract_line_items(text, tables=tables)
-    if not line_items:
-        notes.append("No structured line items matched deterministic table patterns.")
-
-    return ExtractedInvoiceData(
-        vendor_name=vendor_name,
-        vendor_tax_id=vendor_tax_id,
-        supplier_code=supplier_code,
-        invoice_number=invoice_number,
-        invoice_date=invoice_date,
-        due_date=due_date,
-        currency=currency,
-        subtotal=subtotal,
-        tax_amount=tax_amount,
-        total_amount=total_amount,
-        line_items=line_items,
-        layout_hash=layout_hash,
-        raw_text_preview=text[:1000],
-        extraction_notes=notes,
-    )
+    data = _parse_one(text)
+    if row_text:
+        fallback = _parse_one(row_text)
+        for name in ExtractedInvoiceData.model_fields:
+            if getattr(data, name) in (None, []):
+                setattr(data, name, getattr(fallback, name))
+    data.line_items = _items_from_tables(tables or []) or data.line_items
+    data.layout_hash = layout_hash
+    return data

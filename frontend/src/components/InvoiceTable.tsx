@@ -1,4 +1,5 @@
 import { Eye, FileText } from "lucide-react";
+import { formatMoney } from "../format";
 import type { InvoiceSummary } from "../types";
 import { LifecycleBadge, VerificationBadge } from "./StatusBadge";
 
@@ -12,7 +13,7 @@ interface InvoiceTableProps {
 export function InvoiceTable({
   invoices,
   selectedInvoiceId,
-  emptyMessage = "No invoices found. Upload a PDF invoice to begin verification.",
+  emptyMessage = "No invoices found. Upload an invoice to begin verification.",
   onSelectInvoice,
 }: InvoiceTableProps) {
   if (invoices.length === 0) {
@@ -48,18 +49,18 @@ export function InvoiceTable({
                 onClick={() => onSelectInvoice(inv.id)}
               >
                 <td>
-                  <strong>{inv.invoice_number}</strong>
+                  <strong>{inv.invoice_number ?? "Not found"}</strong>
                 </td>
                 <td>
                   {inv.supplier_name ?? (
                     <span style={{ color: "var(--text-muted)" }}>
-                      Unmatched Supplier
+                      {inv.vendor_name ?? "Supplier not found"} (not registered)
                     </span>
                   )}
                 </td>
-                <td>{inv.invoice_date}</td>
+                <td>{inv.invoice_date ?? "Not found"}</td>
                 <td className="mono">
-                  {inv.currency} {inv.total_amount}
+                  {formatMoney(inv.currency, inv.total_amount)}
                 </td>
                 <td>
                   <VerificationBadge status={inv.verification_status} />

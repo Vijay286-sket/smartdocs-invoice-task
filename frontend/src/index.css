@@ -996,3 +996,49 @@ body {
     grid-template-columns: 1fr;
   }
 }
+
+/* Original document beside the extracted fields */
+.document-workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr);
+  gap: 1.25rem;
+  align-items: start;
+}
+.document-pane {
+  position: sticky;
+  top: calc(var(--header-height) + 1rem);
+  font-size: 0.82rem;
+}
+.document-pane object {
+  display: block;
+  width: 100%;
+  height: 75vh;
+  margin-bottom: 0.5rem;
+  object-fit: contain;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+}
+.line-edit-row {
+  display: grid;
+  grid-template-columns: minmax(0, 2.2fr) minmax(0, 0.7fr) repeat(3, minmax(0, 1fr)) auto;
+  gap: 0.35rem;
+}
+.cell-differs {
+  background: var(--warning-bg);
+  color: var(--warning-text);
+  font-weight: 600;
+}
+@media (max-width: 1100px) {
+  .document-workspace {
+    grid-template-columns: 1fr;
+  }
+  .document-pane {
+    position: static;
+  }
+}
+@media (max-width: 640px) {
+  .line-edit-row {
+    grid-template-columns: 1fr 1fr;
+  }
+}

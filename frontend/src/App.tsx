@@ -16,6 +16,7 @@ import { OverviewView } from "./components/OverviewView";
 import { Sidebar, type NavSection } from "./components/Sidebar";
 import { UploadView } from "./components/UploadView";
 import type {
+  InvoiceCorrection,
   InvoiceDetail,
   InvoiceIntake,
   InvoiceSummary,
@@ -70,8 +71,8 @@ export function App() {
     return invoices.filter((inv) => {
       if (!q) return true;
       return (
-        inv.invoice_number.toLowerCase().includes(q) ||
-        (inv.supplier_name ?? "").toLowerCase().includes(q) ||
+        (inv.invoice_number ?? "").toLowerCase().includes(q) ||
+        (inv.supplier_name ?? inv.vendor_name ?? "").toLowerCase().includes(q) ||
         inv.verification_status.toLowerCase().includes(q)
       );
     });
@@ -91,8 +92,8 @@ export function App() {
     () =>
       filteredInvoices.filter(
         (inv) =>
-          inv.verification_status === "needs_review" ||
-          inv.verification_status === "invalid"
+          inv.lifecycle_status === "in_review" &&
+          inv.verification_status !== "passed"
       ),
     [filteredInvoices]
   );
@@ -101,8 +102,8 @@ export function App() {
     () =>
       invoices.filter(
         (inv) =>
-          inv.verification_status === "needs_review" ||
-          inv.verification_status === "invalid"
+          inv.lifecycle_status === "in_review" &&
+          inv.verification_status !== "passed"
       ).length,
     [invoices]
   );
@@ -142,15 +143,7 @@ export function App() {
     }
   }
 
-  async function handleSaveCorrection(payload: {
-    invoice_number?: string;
-    currency?: string;
-    subtotal?: string;
-    tax_amount?: string;
-    total_amount?: string;
-    actor_email: string;
-    reason: string;
-  }) {
+  async function handleSaveCorrection(payload: InvoiceCorrection) {
     if (!selectedInvoice) return;
     setBusy(true);
     setError(null);
@@ -189,12 +182,16 @@ export function App() {
       );
     } catch (e) {
       setError((e as Error).message);
+      // A refused approval can still have refreshed the findings.
+      await fetchInvoiceDetail(selectedInvoice.id)
+        .then(setSelectedInvoice)
+        .catch(() => undefined);
     } finally {
       setBusy(false);
     }
   }
 
-  const showSplitDetail =
+  const showDetail =
     selectedInvoice !== null &&
     (activeSection === "invoices" || activeSection === "needs_review");
 
@@ -206,6 +203,7 @@ export function App() {
         mobileOpen={mobileMenuOpen}
         onSelect={(section) => {
           setActiveSection(section);
+          setSelectedInvoice(null);
           setError(null);
           setSuccessMsg(null);
         }}
@@ -273,8 +271,8 @@ export function App() {
 
               {(activeSection === "invoices" ||
                 activeSection === "needs_review") && (
-                <div className={showSplitDetail ? "split-workspace" : ""}>
-                  <section className="surface-card">
+                <div>
+                  {!showDetail && <section className="surface-card">
                     <div className="card-header">
                       <div>
                         <h2 className="card-title">
@@ -292,7 +290,7 @@ export function App() {
                         className="btn btn-primary btn-sm"
                         onClick={() => setActiveSection("upload")}
                       >
-                        Upload PDF
+                        Upload Invoice
                       </button>
                     </div>
 
@@ -310,15 +308,16 @@ export function App() {
                       }
                       onSelectInvoice={handleSelectInvoice}
                     />
-                  </section>
+                  </section>}
 
-                  {showSplitDetail && selectedInvoice && (
+                  {showDetail && selectedInvoice && (
                     <InvoiceDetailPanel
                       invoice={selectedInvoice}
                       busy={busy}
                       onBack={() => setSelectedInvoice(null)}
                       onSaveCorrection={handleSaveCorrection}
                       onSubmitReview={handleSubmitReview}
+                      onOpenInvoice={handleSelectInvoice}
                     />
                   )}
                 </div>

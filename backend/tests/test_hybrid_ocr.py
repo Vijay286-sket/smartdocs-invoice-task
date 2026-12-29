@@ -228,6 +228,7 @@ def test_duplicate_detection_works_for_ocr_processed_pdfs(
             f"Invoice Number: {inv_num}",
             "Invoice Date: 2026-12-23",
             "Currency: AUD",
+            "Site Survey | 1 | 100.00 | 0.00 | 100.00",
             "Subtotal: 100.00",
             "Tax Amount: 10.00",
             "Total Amount: 110.00",

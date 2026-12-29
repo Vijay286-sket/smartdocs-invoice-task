@@ -35,13 +35,13 @@ export function UploadView({
       setSelectedFile(null);
       return;
     }
-    if (!file.name.toLowerCase().endsWith(".pdf")) {
-      setLocalError("Only .pdf files are supported.");
+    if (!/\.(pdf|png|jpe?g)$/i.test(file.name)) {
+      setLocalError("Only PDF, PNG and JPEG files are supported.");
       setSelectedFile(null);
       return;
     }
     if (file.size === 0) {
-      setLocalError("The selected PDF file is empty.");
+      setLocalError("The selected file is empty.");
       setSelectedFile(null);
       return;
     }
@@ -71,10 +71,9 @@ export function UploadView({
       <section className="surface-card">
         <div className="card-header">
           <div>
-            <h2 className="card-title">Upload Supplier Invoice PDF</h2>
+            <h2 className="card-title">Upload Supplier Invoice</h2>
             <p className="card-subtitle">
-              SHA-256 intake tracking, PyMuPDF text extraction, and
-              deterministic verification (10 MB max).
+              PDF, PNG or JPEG, up to 10 MB. Scans can take up to a minute.
             </p>
           </div>
         </div>
@@ -94,10 +93,10 @@ export function UploadView({
             </div>
             <div>
               <div style={{ fontWeight: 600, color: "var(--text-primary)" }}>
-                Drag and drop a PDF invoice here
+                Drag and drop an invoice here
               </div>
               <div style={{ fontSize: "0.82rem", color: "var(--text-muted)", maxWidth: "480px" }}>
-                Upload digital or scanned PDF invoices (up to 10 MB). SmartDocs
+                Upload digital, scanned or photographed invoices. SmartDocs
                 automatically reads the invoice details for you.
               </div>
               <div style={{ fontSize: "0.76rem", color: "var(--text-muted)", marginTop: "0.2rem" }}>
@@ -109,7 +108,7 @@ export function UploadView({
             <input
               ref={inputRef}
               type="file"
-              accept=".pdf,application/pdf"
+              accept=".pdf,.png,.jpg,.jpeg"
               style={{ display: "none" }}
               onChange={(e) => handleFilePick(e.target.files?.[0] ?? null)}
             />
@@ -130,7 +129,7 @@ export function UploadView({
               >
                 {busy ? (
                   <>
-                    <Loader2 size={15} /> Processing PDF...
+                    <Loader2 size={15} /> Reading invoice...
                   </>
                 ) : (
                   "Upload & Verify"

@@ -1,85 +1,128 @@
-# SmartDocs — AI-Assisted Invoice Extraction and Verification System
+# The Invoice That Almost Got Paid: Vijay
 
-City council invoice-processing MVP built with FastAPI, PostgreSQL (Neon), synchronous SQLAlchemy 2.0, Alembic, PyMuPDF, and React + TypeScript.
+- **Live app:** https://smartdocs-invoice-task-phi.vercel.app (free hosting: the first request after a quiet period can take about 30 seconds or more)
+- **API docs:** https://smartdocs-api-rxa1.onrender.com/docs
+- **More detail:** [verification log](docs/VERIFICATION_LOG.md) · [questions and assumptions](docs/QUESTIONS_AND_ASSUMPTIONS.md) · [demo script](docs/DEMO_SCRIPT.md)
 
-## Architecture
+## The problem, in my words
 
-- **Backend (`backend/`):**
-  - `app/api/routes/` — Thin HTTP routes (`/`, `/health`, `/health/db`, `/api/v1/invoices/*`).
-  - `app/services/` — PDF validation & PyMuPDF text extraction (`pdf_extractor.py`), deterministic structured parser (`invoice_parser.py`), deterministic verification engine (`verification.py`), and intake/invoice/review persistence (`invoice_service.py`).
-  - `app/models/` — 9 SQLAlchemy 2.0 ORM models (`User`, `Supplier`, `Invoice`, `InvoiceLineItem`, `InvoiceIntake`, `InvoiceDuplicateMatch`, `AuditLog`, `InvoiceReview`, `InvoiceExport`).
-  - `app/schemas/` — Pydantic v2 request/response schemas.
-  - `alembic/` — PostgreSQL schema migrations.
-- **Frontend (`frontend/`):**
-  - React + TypeScript + Vite UI for uploading PDFs, viewing extracted fields & verification reason codes, correcting fields, and submitting human review decisions.
+A council accounts clerk types invoices into a payment system by hand. Last month one bill was paid twice. The second copy probably did not look like a copy: it could have been a scan, a photo or a re-send of the same bill.
 
-## Setup & Running
+So reading the invoice is only half of the job. The tool also has to tell the clerk **which invoices are safe to approve and which need a person to look**, and it must say so when it could not read something. A confident wrong number is worse than an empty box.
 
-### 1. Environment Variables
+## Questions I asked (and the answers), and questions I'd still ask
 
-Copy `.env.example` to `.env` (or use `.env.local` populated by `neon init` / `neon checkout dev --create`) and ensure `DATABASE_URL` points to your PostgreSQL instance. Never commit `.env` or `.env.local`.
+I had no access to a real council. The 25 "client" answers in [the questions document](docs/QUESTIONS_AND_ASSUMPTIONS.md) are **simulated** and are used as assumptions, not facts. The ones that shaped the design most:
 
-### 2. Backend (FastAPI + Alembic)
+| Question | Assumed answer | What it changed |
+|---|---|---|
+| Can the same bill arrive as a different file? | Yes, as another scan or layout | Duplicates are found by content, not only by file |
+| Can an invoice number be reused? | Yes, for a corrected invoice | Same number with a new total is a revision, not a duplicate |
+| What if bank details change? | Stop and verify independently | Bank details are compared with the approved supplier record |
+| Can a clerk approve their own correction? | No | Anyone who corrected an invoice cannot approve it |
+
+I would still ask:
+
+1. How exactly did last month's double payment happen? Was it the same file, a scan, or a new number?
+2. Which layouts and languages do your most common suppliers use, and can I have 50 anonymised examples?
+3. Which file format does the payment system import?
+4. Who may approve, and above what amount do you need two people?
+
+## Assumptions I made
+
+- The tool never pays anything. It prepares a checked record for a person to approve.
+- Someone maintains the list of approved suppliers. An invoice never creates or changes a supplier.
+- Amounts may differ by 0.01 because of rounding.
+- A missing due date or purchase order number is not an error.
+- If an invoice shows only `$`, the currency stays empty, because the tool cannot know which dollar it is.
+
+## What I built and how to run it
+
+Upload a PDF, PNG or JPEG. The tool reads the supplier, number, dates, line items and totals, then shows them **next to the original document** with one of three results:
+
+| Result | Meaning |
+|---|---|
+| **Passed** | Every check passed. A person still approves it. |
+| **Needs review** | Something needs a decision, such as a possible duplicate, a new supplier, changed bank details, a credit note or a weak scan. Approval requires a comment. |
+| **Invalid** | A required value is missing, the sums do not add up, or the bill is already approved. Approval is blocked until it is fixed. |
+
+### How it reads an invoice
+
+1. If the PDF contains text, that text is used directly (PyMuPDF and pdfplumber).
+2. Scans and photos go through **OpenOCR, an AI text-recognition model** that runs on the server. This is the AI in the default setup.
+3. Rules written in Python find the fields. Values that are not found stay empty.
+4. Optionally, a language model reads the text a second time. It can only fill an empty field with a value that is present in the document, and it reports disagreements instead of overwriting. It is **off by default** and has been tested only with simulated responses, not with a real model.
+
+Whether an invoice may be approved is always decided by fixed rules and a person, never by AI.
+
+### Design choices
+
+- **Duplicates:** the tool compares supplier, number, total and currency, date and line items. The check runs again at the moment of approval, and approvals are handled one at a time, so two people cannot approve two copies at once.
+- **Revisions:** same supplier and number with a different total becomes a new version. The earlier version is retired only when the new one is approved.
+- **Bank details:** only a keyed hash is stored in the supplier record and the invoice fields. The original file, which may show the details, is stored so that the clerk can compare it.
+- **Approved invoices are locked.** They must be returned before anyone can edit them.
+- **Original files are stored in PostgreSQL**, because the free host deletes local files on restart. For real volumes I would use object storage.
+
+### Run it locally
+
+You need Python 3.12, Node 20 or newer, and an empty PostgreSQL database.
 
 ```powershell
+# 1. Settings: copy the example, then set DATABASE_URL in .env
+copy .env.example .env
+
+# 2. Backend
 cd backend
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 alembic upgrade head
+python -m app.seed          # adds two made-up suppliers for the demo
 uvicorn app.main:app --reload
-```
 
-API docs are available at `http://localhost:8000/docs`.
-
-### 3. Frontend (React + TypeScript)
-
-```powershell
+# 3. Frontend, in a second terminal
 cd frontend
 npm install
-npm run dev
+npm run dev                 # http://localhost:5173
 ```
 
-Open `http://localhost:5173`.
+The first scan downloads the OCR model, so it is slower. With `ENVIRONMENT=production`, the backend applies migrations and adds the demo suppliers by itself when it starts.
 
-### 4. Running Automated Tests
+To run the tests, point `DATABASE_URL` at a **test database** and run `python -m pytest` in `backend/`. Each test is rolled back.
 
-```powershell
-cd backend
-.\.venv\Scripts\python.exe -m pytest -v
-```
+### Known limits
 
-Tests run against the configured database using savepoint-isolated transactions that roll back cleanly after each test.
+- **There is no login.** The clerk and supervisor email addresses are typed in, so the "cannot approve your own correction" rule can be bypassed by typing another address. Real sign-in is needed before real use.
+- **English labels only.** A German test invoice was marked invalid with most fields empty.
+- **Photos are weaker than PDFs.** On one readable photo the header was right but the line items were not read. On a very poor photo the invoice number was wrong. Both were flagged.
+- **Charges printed outside the table**, such as freight, are not added as line items. The sums then do not match and the clerk adds the line.
+- **OCR on the live app has not been tested.** Scans and photos were tested locally. The free host has little memory and CPU, so they may be slow or fail there.
+- **Not built:** bulk upload, CSV export, reports and email intake. An export table exists in the database but nothing uses it.
+- `BANK_FINGERPRINT_KEY` has a demo default. Set your own before storing real suppliers.
 
-## Demo Workflow
+## How I checked it works
 
-1. Start the backend (`uvicorn app.main:app --reload`) and frontend (`npm run dev`).
-2. Upload a text-based PDF invoice in the **Upload Invoice PDF** panel.
-3. Inspect extracted fields, line items, and deterministic verification reason codes (`passed`, `needs_review`, or `invalid`).
-4. Upload the same PDF again to observe exact-file SHA-256 duplicate quarantine (`duplicate_quarantined` intake linked to the original upload).
-5. Correct any extracted fields in **Correct Extracted Fields** and re-verify.
-6. Submit a human review decision (`approved`, `returned_for_correction`, or `rejected`) in **Record Human Review** (maker-checker prevents a user from approving their own correction).
+- **34 automated tests** pass against PostgreSQL, including real OCR runs.
+- **17 test invoices** went through the running app, including phone-style photos, a revised invoice, changed bank details, a credit note, a two-page invoice and a German invoice.
+- **The double-payment case:** an invoice was approved, then a photo of the same bill was uploaded. The tool blocked it: *"Paying this would pay the bill twice."*
+- **Two people at once:** four copies approved at the same moment gave one approval and three refusals.
 
-## Assumptions & Known Limitations
+The [verification log](docs/VERIFICATION_LOG.md) lists every file, the result, and **what the tool got wrong**. All test invoices are made up. I have not measured accuracy on real ones.
 
-- **Hybrid PDF Extraction (PyMuPDF + OpenOCRv2):**
-  - **Digital PDFs (Primary Path):** Pages with sufficient selectable text (`MIN_NATIVE_TEXT_CHARS=30`) are extracted with PyMuPDF (`extraction_method="pymupdf"`) with `pdfplumber` secondary table/layout extraction, without invoking OCR.
-  - **Scanned / Image-Only PDFs (OCR Fallback):** Pages without sufficient native text are rendered to RGB (`OCR_DPI=200`) and processed via `openocr-python==0.2.0` (`OpenOCRv2` using the ONNX Runtime CPU backend: `backend="onnx"`, `use_gpu=False`, `reading_order="layout"`). Mixed documents produce `extraction_method="hybrid"`.
-  - **Approved Supplier Master:** Suppliers are stored separately in `suppliers` (`APPROVED`, `PENDING`, `BLOCKED`) and matched by `supplier_code`, `tax_registration_number`, or normalized `legal_name`. An `APPROVED` supplier never auto-approves an invoice, and invoices never auto-create or auto-approve supplier records.
-  - **First-Run Model Download:** `OpenOCRv2` is initialized lazily on the first scanned page and reused across requests. On first OCR run, `openocr-python` downloads its ONNX detection and recognition weights into the local HuggingFace/ModelScope cache; subsequent runs work offline from cache.
-  - **OCR Installation:** `pip install openocr-python==0.2.0` (no PyTorch or GPU drivers required).
-  - **Configurable Limits:** `OCR_ENABLED`, `OCR_MAX_PAGES` (default `20`), `OCR_DPI` (default `200`), and `OCR_TIMEOUT_SECONDS` (default `30.0`).
-  - **OCR Accuracy & Human Review:** OCR output can contain character misreads on low-contrast or skewed scans. OCR never bypasses deterministic verification and never auto-approves invoices; missing or mismatched fields remain flagged for human review.
-- **Supported Document Formats:** `.pdf` files up to 10 MB (`%PDF-` header validated). Standalone `.png`/`.jpg` uploads are not yet exposed on `/api/v1/invoices/upload`.
-- **Deterministic parsing:** Structured extraction relies on labeled field patterns and tabular line-item rows without LLM/RAG guessing; missing fields remain `None` and are flagged for review.
-- **MVP auth & RBAC:** Reviewer/clerk identity is passed via email/name in the MVP review/correction forms rather than full JWT/session authentication.
-- **Protected banking data:** `suppliers.approved_bank_details` is unused/empty in the MVP pending envelope-encryption implementation.
-- **Append-only audit logs:** `audit_logs` is insert-only in the service layer; production deployments should also restrict `UPDATE`/`DELETE` privileges at the PostgreSQL role level.
-- **CSV export:** The `invoice_exports` table is modeled, but the batch CSV export endpoint/storage integration is deferred to a later phase.
+## How I used AI tools
 
-## Submission Documentation
+- **In the product:** OpenOCR reads scans and photos. The optional language model is described above.
+- **While building:** Claude Code reviewed the first version, then wrote most of the fixes, tests, test invoices and documentation in the final round.
+- **What the review found in the first version:** the same bill sent as a different file passed and could be approved twice, an invalid invoice could be approved, and a missing date was filled with today's date. These are fixed and covered by tests.
+- **Where the AI's own work was wrong:** its first rewrite of the reader lost the number and line items on a scan that worked before, and its OCR confidence limit was too low to flag a badly read photo. Running real files through the app exposed both.
 
-- [Verification Log](docs/VERIFICATION_LOG.md)
-- [Questions, Assumptions & Discovery Q&A](docs/QUESTIONS_AND_ASSUMPTIONS.md)
-- [3–5 Minute Demo Script](docs/DEMO_SCRIPT.md)
-- Synthetic Test Invoices: `demo_invoices/` (synthetic test data only)
+## What I'd do next with more time
+
+1. Add sign-in with clerk, supervisor and finance manager roles.
+2. Measure accuracy on real, anonymised invoices, then test the second reader with a real model.
+3. Add bulk upload and a CSV export of approved invoices.
+4. Read line items better from photos, and support more languages.
+
+## Demo
+
+Try the [live app](https://smartdocs-invoice-task-phi.vercel.app) with the files in [`demo_invoices/`](demo_invoices). The [demo script](docs/DEMO_SCRIPT.md) is a four-minute walkthrough.

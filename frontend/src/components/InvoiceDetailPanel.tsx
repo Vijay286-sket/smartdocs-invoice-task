@@ -1,6 +1,13 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { ArrowLeft, CheckCircle2, Loader2 } from "lucide-react";
-import type { InvoiceDetail, ReviewDecision } from "../types";
+import { ArrowLeft, CheckCircle2, Loader2, Plus, Trash2 } from "lucide-react";
+import { documentUrl } from "../api";
+import { formatAmount, formatMoney } from "../format";
+import type {
+  InvoiceCorrection,
+  InvoiceDetail,
+  LineItemInput,
+  ReviewDecision,
+} from "../types";
 import { LifecycleBadge, VerificationBadge } from "./StatusBadge";
 import { VerificationOutcomeCard } from "./VerificationOutcomeCard";
 
@@ -10,21 +17,54 @@ interface InvoiceDetailPanelProps {
   invoice: InvoiceDetail;
   busy: boolean;
   onBack?: () => void;
-  onSaveCorrection: (payload: {
-    invoice_number?: string;
-    currency?: string;
-    subtotal?: string;
-    tax_amount?: string;
-    total_amount?: string;
-    actor_email: string;
-    reason: string;
-  }) => Promise<void>;
+  onSaveCorrection: (payload: InvoiceCorrection) => Promise<void>;
   onSubmitReview: (payload: {
     reviewer_email: string;
     reviewer_name: string;
     decision: ReviewDecision;
     comments?: string;
   }) => Promise<void>;
+  onOpenInvoice: (invoiceId: string) => void;
+}
+
+const FIELDS = [
+  { name: "vendor_name", label: "Supplier Name", type: "text" },
+  { name: "vendor_tax_id", label: "Supplier Tax ID", type: "text" },
+  { name: "invoice_number", label: "Invoice Number", type: "text" },
+  { name: "currency", label: "Currency (e.g. AUD)", type: "text" },
+  { name: "invoice_date", label: "Invoice Date", type: "date" },
+  { name: "due_date", label: "Due Date (optional)", type: "date" },
+  { name: "subtotal", label: "Subtotal", type: "amount" },
+  { name: "tax_amount", label: "Tax Amount", type: "amount" },
+  { name: "total_amount", label: "Total Amount", type: "amount" },
+] as const;
+
+const LINE_FIELDS = [
+  { name: "description", label: "Description" },
+  { name: "quantity", label: "Qty" },
+  { name: "unit_price", label: "Unit Price" },
+  { name: "tax_amount", label: "Tax" },
+  { name: "line_total", label: "Line Total" },
+] as const;
+
+type FieldValues = Record<(typeof FIELDS)[number]["name"], string>;
+
+function fieldValues(invoice: InvoiceDetail): FieldValues {
+  return Object.fromEntries(
+    FIELDS.map((f) => [f.name, invoice[f.name] ?? ""])
+  ) as FieldValues;
+}
+
+function lineValues(invoice: InvoiceDetail): LineItemInput[] {
+  return invoice.line_items.map(
+    ({ description, quantity, unit_price, tax_amount, line_total }) => ({
+      description,
+      quantity,
+      unit_price,
+      tax_amount,
+      line_total,
+    })
+  );
 }
 
 export function InvoiceDetailPanel({
@@ -33,42 +73,56 @@ export function InvoiceDetailPanel({
   onBack,
   onSaveCorrection,
   onSubmitReview,
+  onOpenInvoice,
 }: InvoiceDetailPanelProps) {
   const [activeTab, setActiveTab] = useState<DetailTab>("findings");
 
-  // Correction form state
-  const [editInvNum, setEditInvNum] = useState(invoice.invoice_number);
-  const [editCurrency, setEditCurrency] = useState(invoice.currency);
-  const [editSubtotal, setEditSubtotal] = useState(invoice.subtotal);
-  const [editTax, setEditTax] = useState(invoice.tax_amount);
-  const [editTotal, setEditTotal] = useState(invoice.total_amount);
+  const [fields, setFields] = useState(() => fieldValues(invoice));
+  const [lines, setLines] = useState(() => lineValues(invoice));
   const [actorEmail, setActorEmail] = useState("clerk@council.local");
-  const [correctionReason, setCorrectionReason] = useState(
-    "Manual field correction during review"
-  );
+  const [correctionReason, setCorrectionReason] = useState("");
 
-  // Review form state
   const [reviewerEmail, setReviewerEmail] = useState("supervisor@council.local");
   const [reviewerName, setReviewerName] = useState("Finance Supervisor");
-  const [decision, setDecision] = useState<ReviewDecision>("approved");
+  const [decision, setDecision] = useState<ReviewDecision | "">("");
   const [comments, setComments] = useState("");
 
+  const editable = invoice.lifecycle_status === "in_review";
+  const reviewable = editable || invoice.lifecycle_status === "approved";
+  const canApprove = editable && invoice.verification_status !== "invalid";
+  const commentRequired =
+    decision !== "approved" || invoice.verification_status !== "passed";
+
   useEffect(() => {
-    setEditInvNum(invoice.invoice_number);
-    setEditCurrency(invoice.currency);
-    setEditSubtotal(invoice.subtotal);
-    setEditTax(invoice.tax_amount);
-    setEditTotal(invoice.total_amount);
+    setFields(fieldValues(invoice));
+    setLines(lineValues(invoice));
+    setCorrectionReason("");
+    setDecision("");
   }, [invoice]);
+
+  useEffect(() => setActiveTab("findings"), [invoice.id]);
+
+  function changeLine(index: number, name: keyof LineItemInput, value: string) {
+    setLines((current) =>
+      current.map((line, i) => (i === index ? { ...line, [name]: value } : line))
+    );
+  }
 
   async function handleCorrectionSubmit(e: FormEvent) {
     e.preventDefault();
+    // Send only what changed, so the audit log shows exactly what a person touched.
+    const original = fieldValues(invoice);
+    const changes = Object.fromEntries(
+      FIELDS.filter((f) => fields[f.name] !== original[f.name]).map((f) => [
+        f.name,
+        fields[f.name].trim() || null,
+      ])
+    );
+    const linesChanged =
+      JSON.stringify(lines) !== JSON.stringify(lineValues(invoice));
     await onSaveCorrection({
-      invoice_number: editInvNum,
-      currency: editCurrency,
-      subtotal: editSubtotal,
-      tax_amount: editTax,
-      total_amount: editTotal,
+      ...changes,
+      ...(linesChanged ? { line_items: lines } : {}),
       actor_email: actorEmail,
       reason: correctionReason,
     });
@@ -76,6 +130,7 @@ export function InvoiceDetailPanel({
 
   async function handleReviewSubmit(e: FormEvent) {
     e.preventDefault();
+    if (!decision) return;
     await onSubmitReview({
       reviewer_email: reviewerEmail,
       reviewer_name: reviewerName,
@@ -99,10 +154,11 @@ export function InvoiceDetailPanel({
             </button>
           )}
           <div>
-            <h2 className="card-title">Invoice {invoice.invoice_number}</h2>
+            <h2 className="card-title">Invoice {invoice.invoice_number ?? "(number not found)"}</h2>
             <p className="card-subtitle">
-              {invoice.supplier_name ?? "Unmatched Supplier"} · SHA-256{" "}
-              <span className="mono">{invoice.document_sha256.slice(0, 12)}…</span>
+              {invoice.supplier_name ??
+                `${invoice.vendor_name ?? "Supplier not found"} (not registered)`}
+              {invoice.revision_seq > 1 && ` · Version ${invoice.revision_seq}`}
             </p>
           </div>
         </div>
@@ -112,22 +168,46 @@ export function InvoiceDetailPanel({
         </div>
       </div>
 
+      <div className="document-workspace">
+        <div className="document-pane">
+          {invoice.has_document ? (
+            <>
+              <object
+                key={invoice.id}
+                data={documentUrl(invoice.id)}
+                aria-label="Original invoice document"
+              />
+              <a href={documentUrl(invoice.id)} target="_blank" rel="noreferrer">
+                Open the original in a new tab
+              </a>
+            </>
+          ) : (
+            <div className="empty-state">
+              The original file is not stored for this invoice.
+            </div>
+          )}
+        </div>
+        <div>
       {/* A. Invoice Summary */}
       <div className="summary-grid">
         <div>
           <div className="summary-label">Invoice Date</div>
-          <div className="summary-val">{invoice.invoice_date}</div>
+          <div className="summary-val">{invoice.invoice_date ?? "Not found"}</div>
+        </div>
+        <div>
+          <div className="summary-label">Due Date</div>
+          <div className="summary-val">{invoice.due_date ?? "Not shown"}</div>
         </div>
         <div>
           <div className="summary-label">Subtotal / Tax</div>
           <div className="summary-val mono">
-            {invoice.subtotal} + {invoice.tax_amount}
+            {formatAmount(invoice.subtotal)} + {formatAmount(invoice.tax_amount)}
           </div>
         </div>
         <div>
           <div className="summary-label">Total Amount</div>
           <div className="summary-val mono">
-            {invoice.currency} {invoice.total_amount}
+            {formatMoney(invoice.currency, invoice.total_amount)}
           </div>
         </div>
       </div>
@@ -178,9 +258,67 @@ export function InvoiceDetailPanel({
           verificationStatus={invoice.verification_status}
           reasons={invoice.verification_reasons}
           invoice={invoice}
-          onGoToCorrection={() => setActiveTab("correct")}
-          onGoToReview={() => setActiveTab("review")}
+          onGoToCorrection={editable ? () => setActiveTab("correct") : undefined}
+          onGoToReview={reviewable ? () => setActiveTab("review") : undefined}
         />
+      )}
+
+      {activeTab === "findings" && invoice.duplicate_matches.length > 0 && (
+        <div style={{ marginTop: "1rem" }}>
+          <h3 className="card-title">Compare with matching invoices</h3>
+          <div className="table-wrap">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>Field</th>
+                  <th>This invoice</th>
+                  {invoice.duplicate_matches.map((m) => (
+                    <th key={m.id}>
+                      {m.candidate && (
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          onClick={() => onOpenInvoice(m.candidate!.id)}
+                        >
+                          Open match
+                        </button>
+                      )}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {(
+                  [
+                    ["Supplier", "vendor_name"],
+                    ["Number", "invoice_number"],
+                    ["Date", "invoice_date"],
+                    ["Currency", "currency"],
+                    ["Subtotal", "subtotal"],
+                    ["Tax", "tax_amount"],
+                    ["Total", "total_amount"],
+                    ["Status", "lifecycle_status"],
+                  ] as const
+                ).map(([label, name]) => (
+                  <tr key={name} style={{ cursor: "default" }}>
+                    <td>{label}</td>
+                    <td>{invoice[name] ?? "Not found"}</td>
+                    {invoice.duplicate_matches.map((m) => {
+                      const other = m.candidate?.[name] ?? null;
+                      const differs = other !== invoice[name];
+                      return (
+                        <td key={m.id} className={differs ? "cell-differs" : ""}>
+                          {other ?? "Not found"}
+                          {differs && " (differs)"}
+                        </td>
+                      );
+                    })}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
       )}
 
       {/* C. Extracted Line Items */}
@@ -188,7 +326,7 @@ export function InvoiceDetailPanel({
         <div>
           {invoice.line_items.length === 0 ? (
             <div className="empty-state">
-              No structured line items were extracted from this PDF.
+              No structured line items were read from this document.
             </div>
           ) : (
             <div className="table-wrap">
@@ -206,11 +344,11 @@ export function InvoiceDetailPanel({
                   {invoice.line_items.map((li) => (
                     <tr key={li.id} style={{ cursor: "default" }}>
                       <td>{li.description}</td>
-                      <td className="mono">{li.quantity}</td>
-                      <td className="mono">{li.unit_price}</td>
-                      <td className="mono">{li.tax_amount}</td>
+                      <td className="mono">{Number(li.quantity)}</td>
+                      <td className="mono">{formatAmount(li.unit_price)}</td>
+                      <td className="mono">{formatAmount(li.tax_amount)}</td>
                       <td className="mono">
-                        <strong>{li.line_total}</strong>
+                        <strong>{formatAmount(li.line_total)}</strong>
                       </td>
                     </tr>
                   ))}
@@ -222,56 +360,69 @@ export function InvoiceDetailPanel({
       )}
 
       {/* D. Correct Extracted Fields */}
-      {activeTab === "correct" && (
+      {activeTab === "correct" && !editable && (
+        <div className="empty-state">
+          This invoice is {invoice.lifecycle_status.replace(/_/g, " ")} and cannot
+          be edited. An approved invoice must first be returned for correction.
+        </div>
+      )}
+      {activeTab === "correct" && editable && (
         <form onSubmit={handleCorrectionSubmit} className="form-grid">
-          <label className="field-label">
-            Invoice Number
-            <input
-              className="field-input"
-              value={editInvNum}
-              onChange={(e) => setEditInvNum(e.target.value)}
-              required
-            />
-          </label>
-          <label className="field-label">
-            Currency (ISO-4217)
-            <input
-              className="field-input"
-              value={editCurrency}
-              onChange={(e) => setEditCurrency(e.target.value.toUpperCase())}
-              maxLength={3}
-              required
-            />
-          </label>
+          {FIELDS.map((f) => (
+            <label key={f.name} className="field-label">
+              {f.label}
+              <input
+                className="field-input"
+                type={f.type === "date" ? "date" : "text"}
+                inputMode={f.type === "amount" ? "decimal" : undefined}
+                maxLength={f.name === "currency" ? 3 : undefined}
+                value={fields[f.name]}
+                placeholder="Not found"
+                onChange={(e) =>
+                  setFields((current) => ({ ...current, [f.name]: e.target.value }))
+                }
+              />
+            </label>
+          ))}
 
-          <div className="form-group-3">
-            <label className="field-label">
-              Subtotal
-              <input
-                className="field-input mono"
-                value={editSubtotal}
-                onChange={(e) => setEditSubtotal(e.target.value)}
-                required
-              />
-            </label>
-            <label className="field-label">
-              Tax Amount
-              <input
-                className="field-input mono"
-                value={editTax}
-                onChange={(e) => setEditTax(e.target.value)}
-                required
-              />
-            </label>
-            <label className="field-label">
-              Total Amount
-              <input
-                className="field-input mono"
-                value={editTotal}
-                onChange={(e) => setEditTotal(e.target.value)}
-                required
-              />
-            </label>
+          <div className="field-label full">
+            Line Items
+            {lines.map((line, index) => (
+              <div key={index} className="line-edit-row">
+                {LINE_FIELDS.map((f) => (
+                  <input
+                    key={f.name}
+                    className="field-input"
+                    aria-label={`Line ${index + 1} ${f.label}`}
+                    placeholder={f.label}
+                    value={line[f.name]}
+                    onChange={(e) => changeLine(index, f.name, e.target.value)}
+                    required
+                  />
+                ))}
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  aria-label={`Remove line ${index + 1}`}
+                  onClick={() => setLines((c) => c.filter((_, i) => i !== index))}
+                >
+                  <Trash2 size={14} />
+                </button>
+              </div>
+            ))}
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              style={{ justifySelf: "start", alignSelf: "flex-start" }}
+              onClick={() =>
+                setLines((c) => [
+                  ...c,
+                  { description: "", quantity: "1", unit_price: "", tax_amount: "0", line_total: "" },
+                ])
+              }
+            >
+              <Plus size={14} /> Add line
+            </button>
           </div>
 
           <label className="field-label">
@@ -289,6 +440,7 @@ export function InvoiceDetailPanel({
             <input
               className="field-input"
               value={correctionReason}
+              placeholder="e.g. Total misread by the scan"
               onChange={(e) => setCorrectionReason(e.target.value)}
               required
             />
@@ -311,7 +463,13 @@ export function InvoiceDetailPanel({
       {/* E. Human Review & F. Review History */}
       {activeTab === "review" && (
         <div style={{ display: "flex", flexDirection: "column", gap: "1.25rem" }}>
-          <form onSubmit={handleReviewSubmit} className="form-grid">
+          {!reviewable && (
+            <div className="empty-state">
+              This invoice is {invoice.lifecycle_status.replace(/_/g, " ")}. No
+              further decision is possible.
+            </div>
+          )}
+          {reviewable && <form onSubmit={handleReviewSubmit} className="form-grid">
             <label className="field-label">
               Reviewer Email
               <input
@@ -337,13 +495,20 @@ export function InvoiceDetailPanel({
                 className="field-input"
                 value={decision}
                 onChange={(e) => setDecision(e.target.value as ReviewDecision)}
+                required
               >
-                <option value="approved">Approved</option>
+                <option value="" disabled>
+                  Choose a decision
+                </option>
+                {canApprove && <option value="approved">Approved</option>}
                 <option value="returned_for_correction">
                   Returned for Correction
                 </option>
-                <option value="rejected">Rejected</option>
+                {editable && <option value="rejected">Rejected</option>}
               </select>
+              {editable && !canApprove && (
+                <span>Approval is blocked until the errors are fixed.</span>
+              )}
             </label>
             <label className="field-label full">
               Review Comments
@@ -352,6 +517,7 @@ export function InvoiceDetailPanel({
                 rows={2}
                 placeholder="Explain approval, correction request, or rejection reason..."
                 value={comments}
+                required={commentRequired}
                 onChange={(e) => setComments(e.target.value)}
               />
             </label>
@@ -368,7 +534,7 @@ export function InvoiceDetailPanel({
                 )}
               </button>
             </div>
-          </form>
+          </form>}
 
           <div>
             <h3
@@ -430,6 +596,8 @@ export function InvoiceDetailPanel({
           </div>
         </div>
       )}
+        </div>
+      </div>
     </section>
   );
 }

@@ -37,24 +37,22 @@ def compute_line_items_signature(
     return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
 
 
+def _amount(value: Decimal | None) -> str:
+    if value is None:
+        return "not found"
+    return f"{value:,.2f}" if value == round(value, 2) else f"{value.normalize():,f}"
+
+
 def verify_invoice_data(
     data: ExtractedInvoiceData,
     *,
     supplier: Supplier | None = None,
     supplier_identity_mismatch: bool = False,
-    is_exact_duplicate: bool = False,
+    supplier_matched_by_name_only: bool = False,
+    extra_reasons: Sequence[VerificationReason] = (),
 ) -> VerificationResult:
     """Run deterministic verification checks and return status + reason codes."""
     reasons: list[VerificationReason] = []
-
-    if is_exact_duplicate:
-        reasons.append(
-            VerificationReason(
-                code="ERR_DUP_SUBMISSION",
-                severity="error",
-                message="Exact SHA-256 file duplicate of a previously uploaded invoice.",
-            )
-        )
 
     # 1. Required-field checks
     if not data.vendor_name and supplier is None:
@@ -65,7 +63,7 @@ def verify_invoice_data(
                 message="Supplier/vendor name is missing from the extracted invoice.",
             )
         )
-    if not data.invoice_number or data.invoice_number == "MISSING":
+    if not data.invoice_number:
         reasons.append(
             VerificationReason(
                 code="REV_MISSING_FIELD",
@@ -81,7 +79,7 @@ def verify_invoice_data(
                 message="Invoice date is missing.",
             )
         )
-    if not data.currency or data.currency == "UNK":
+    if not data.currency:
         reasons.append(
             VerificationReason(
                 code="REV_MISSING_FIELD",
@@ -98,6 +96,20 @@ def verify_invoice_data(
             )
         )
 
+    for value, label in (
+        (data.subtotal, "Subtotal"),
+        (data.tax_amount, "Tax amount"),
+        (data.line_items or None, "Line items"),
+    ):
+        if value is None:
+            reasons.append(
+                VerificationReason(
+                    code="REV_MISSING_FIELD",
+                    severity="warning",
+                    message=f"{label} could not be read, so the totals are not fully checked.",
+                )
+            )
+
     # 2. Arithmetic checks (Decimal exactness)
     if (
         data.subtotal is not None
@@ -111,54 +123,40 @@ def verify_invoice_data(
                     code="ERR_TOTAL_MISMATCH",
                     severity="error",
                     message=(
-                        f"Subtotal ({data.subtotal}) + Tax ({data.tax_amount}) = "
-                        f"{expected_total} does not match Total ({data.total_amount})."
+                        f"Subtotal ({_amount(data.subtotal)}) + Tax ({_amount(data.tax_amount)}) = "
+                        f"{_amount(expected_total)} does not match Total ({_amount(data.total_amount)})."
                     ),
                 )
             )
 
     if data.line_items:
         line_sum = Decimal("0.00")
-        line_tax_sum = Decimal("0.00")
         for idx, item in enumerate(data.line_items, start=1):
-            expected_line = item.quantity * item.unit_price + item.tax_amount
-            if abs(expected_line - item.line_total) > _TOLERANCE:
+            net = item.quantity * item.unit_price
+            # Suppliers print line totals either before or after tax.
+            if min(abs(net - item.line_total), abs(net + item.tax_amount - item.line_total)) > _TOLERANCE:
                 reasons.append(
                     VerificationReason(
                         code="ERR_TOTAL_MISMATCH",
                         severity="error",
                         message=(
-                            f"Line item #{idx} ({item.description}): "
-                            f"{item.quantity} * {item.unit_price} + {item.tax_amount} = "
-                            f"{expected_line} does not match line total ({item.line_total})."
+                            f"Line item #{idx} ({item.description}): {item.quantity.normalize():f} x "
+                            f"{_amount(item.unit_price)} = {_amount(net)} does not "
+                            f"match line total ({_amount(item.line_total)})."
                         ),
                     )
                 )
             line_sum += item.line_total
-            line_tax_sum += item.tax_amount
 
-        # When line items are tax-exclusive (invoice-level CGST/SGST), line_sum matches subtotal;
-        # when line items include tax, line_sum matches total_amount.
-        if line_tax_sum == Decimal("0.00") and data.subtotal is not None:
-            if abs(line_sum - data.subtotal) > _TOLERANCE:
-                reasons.append(
-                    VerificationReason(
-                        code="ERR_TOTAL_MISMATCH",
-                        severity="error",
-                        message=(
-                            f"Sum of pre-tax line items ({line_sum}) does not match "
-                            f"subtotal ({data.subtotal})."
-                        ),
-                    )
-                )
-        elif data.total_amount is not None and abs(line_sum - data.total_amount) > _TOLERANCE:
+        targets = [t for t in (data.subtotal, data.total_amount) if t is not None]
+        if targets and all(abs(line_sum - t) > _TOLERANCE for t in targets):
             reasons.append(
                 VerificationReason(
                     code="ERR_TOTAL_MISMATCH",
                     severity="error",
                     message=(
-                        f"Sum of line items ({line_sum}) does not match "
-                        f"invoice total ({data.total_amount})."
+                        f"Sum of line items ({_amount(line_sum)}) matches neither the subtotal "
+                        f"({_amount(data.subtotal)}) nor the total ({_amount(data.total_amount)})."
                     ),
                 )
             )
@@ -207,6 +205,29 @@ def verify_invoice_data(
                 ),
             )
         )
+
+    if supplier is not None and supplier_matched_by_name_only:
+        reasons.append(
+            VerificationReason(
+                code="REV_SUPPLIER_MISMATCH",
+                severity="warning",
+                message=(
+                    f"Matched to '{supplier.legal_name}' by name only. The invoice shows no tax ID "
+                    "to confirm it."
+                ),
+            )
+        )
+
+    if data.is_credit_note or (data.total_amount is not None and data.total_amount < 0):
+        reasons.append(
+            VerificationReason(
+                code="REV_CREDIT_NOTE",
+                severity="warning",
+                message="This is a credit note, not a bill. Do not pay it as an invoice.",
+            )
+        )
+
+    reasons.extend(extra_reasons)
 
     if any(r.severity == "error" for r in reasons):
         status = InvoiceVerificationStatus.INVALID

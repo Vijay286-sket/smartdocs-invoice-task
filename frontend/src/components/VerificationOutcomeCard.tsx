@@ -6,6 +6,7 @@ import {
   Wrench,
   XCircle,
 } from "lucide-react";
+import { formatAmount, formatMoney } from "../format";
 import type {
   InvoiceDetail,
   InvoiceIntake,
@@ -21,28 +22,37 @@ import {
 const REASON_TITLES: Record<string, string> = {
   ALL_CHECKS_PASSED: "All Deterministic Checks Passed",
   ERR_DUP_SUBMISSION: "Exact File Duplicate Detected",
-  ERR_DUP_PAID: "Confirmed Duplicate of Paid Invoice",
+  ERR_DUP_PAID: "Duplicate of an Approved or Paid Invoice",
   ERR_TOTAL_MISMATCH: "Financial Arithmetic Mismatch",
   ERR_BLOCKED_SUPPLIER: "Blocked or Inactive Supplier",
   ERR_CORRUPT_FILE: "Corrupt or Unreadable PDF",
   SCANNED_OR_EMPTY_PDF: "Scanned or Image-Only PDF (No Extractable Text)",
   REV_NEW_SUPPLIER: "Unregistered Supplier",
-  SUPPLIER_ON_HOLD: "Supplier On Hold",
-  REV_MISSING_FIELD: "Missing Mandatory Field",
+  REV_MISSING_FIELD: "Missing Field",
+  REV_POTENTIAL_DUPLICATE: "Possible Duplicate Invoice",
+  REV_REVISED_INV: "Different Version of an Existing Invoice",
+  REV_BANK_CHANGE: "Check the Bank Details",
+  REV_SUPPLIER_MISMATCH: "Supplier Details Do Not Match",
+  REV_SUPPLIER_PENDING: "Supplier Not Yet Approved",
+  REV_CREDIT_NOTE: "Credit Note",
+  REV_OCR_LOW: "Hard-to-Read Document",
+  REV_AI_FILLED: "Value Read by AI",
+  REV_AI_DISAGREES: "AI and Rules Disagree",
+  REV_LEGACY_RECORD: "Checked by an Earlier Version",
 };
 
 function getReadableTitle(code: string): string {
   return REASON_TITLES[code] ?? code.replace(/_/g, " ");
 }
 
-function formatDisplayField(value: string | null | undefined, missingToken?: string): string {
-  if (!value || (missingToken && value === missingToken)) {
+function formatDisplayField(value: string | null | undefined): string {
+  if (!value) {
     return "Not extracted";
   }
   return value;
 }
 
-function parseMoney(raw: string | undefined): number | null {
+function parseMoney(raw: string | null | undefined): number | null {
   if (!raw) return null;
   const n = Number(raw);
   return Number.isFinite(n) ? n : null;
@@ -79,7 +89,7 @@ export function VerificationOutcomeCard({
   const subNum = parseMoney(invoice?.subtotal);
   const taxNum = parseMoney(invoice?.tax_amount);
   const computedSum =
-    subNum !== null && taxNum !== null ? (subNum + taxNum).toFixed(4) : null;
+    subNum !== null && taxNum !== null ? (subNum + taxNum).toFixed(2) : null;
 
   // 4. EXACT DUPLICATE STATE
   if (duplicateDetected) {
@@ -128,7 +138,7 @@ export function VerificationOutcomeCard({
             <div className="summary-label">Original Invoice</div>
             <div className="summary-val">
               {invoice
-                ? `${formatDisplayField(invoice.invoice_number, "MISSING")} (${invoice.currency} ${invoice.total_amount})`
+                ? `${formatDisplayField(invoice.invoice_number)} (${formatMoney(invoice.currency, invoice.total_amount)})`
                 : "Linked to original intake"}
             </div>
           </div>
@@ -170,7 +180,7 @@ export function VerificationOutcomeCard({
             <div>
               <div className="summary-label">Invoice Number</div>
               <div className="summary-val">
-                {formatDisplayField(invoice.invoice_number, "MISSING")}
+                {formatDisplayField(invoice.invoice_number)}
               </div>
             </div>
             <div>
@@ -181,13 +191,12 @@ export function VerificationOutcomeCard({
             </div>
             <div>
               <div className="summary-label">Invoice Date</div>
-              <div className="summary-val">{invoice.invoice_date}</div>
+              <div className="summary-val">{formatDisplayField(invoice.invoice_date)}</div>
             </div>
             <div>
               <div className="summary-label">Amount</div>
               <div className="summary-val mono">
-                {formatDisplayField(invoice.currency, "UNK")}{" "}
-                {invoice.total_amount}
+                {formatMoney(invoice.currency, invoice.total_amount)}
               </div>
             </div>
           </div>
@@ -209,7 +218,7 @@ export function VerificationOutcomeCard({
           </div>
           <div className="check-row passed">
             <CheckCircle2 size={15} />
-            <span>No exact-file SHA-256 duplicate found</span>
+            <span>No matching or earlier version of this invoice found</span>
           </div>
         </div>
 
@@ -279,9 +288,9 @@ export function VerificationOutcomeCard({
         </div>
 
         <div className="recommended-box">
-          <strong>Recommended Next Action:</strong> Verify supplier identity
-          against approved procurement records or resolve the flagged warning,
-          then record a supervisor decision in Human Review.
+          <strong>Next step:</strong> Compare the points above with the
+          document. Correct the fields, or approve with a comment that says how
+          each point was resolved.
         </div>
 
         {onGoToReview && (
@@ -327,15 +336,14 @@ export function VerificationOutcomeCard({
           <div>
             <div className="summary-label">Subtotal + Tax (Computed)</div>
             <div className="summary-val mono">
-              {invoice.subtotal} + {invoice.tax_amount} ={" "}
+              {formatAmount(invoice.subtotal)} + {formatAmount(invoice.tax_amount)} ={" "}
               {computedSum ?? "N/A"}
             </div>
           </div>
           <div>
             <div className="summary-label">Extracted Total</div>
             <div className="summary-val mono" style={{ color: "var(--danger-text)" }}>
-              {formatDisplayField(invoice.currency, "UNK")}{" "}
-              {invoice.total_amount}
+              {formatMoney(invoice.currency, invoice.total_amount)}
             </div>
           </div>
         </div>

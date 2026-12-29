@@ -41,14 +41,14 @@ export interface InvoiceSummary {
   id: string;
   supplier_id: string | null;
   supplier_name: string | null;
-  invoice_number: string;
-  normalized_invoice_number: string;
-  invoice_date: string;
+  vendor_name: string | null;
+  invoice_number: string | null;
+  invoice_date: string | null;
   due_date: string | null;
-  currency: string;
-  subtotal: string;
-  tax_amount: string;
-  total_amount: string;
+  currency: string | null;
+  subtotal: string | null;
+  tax_amount: string | null;
+  total_amount: string | null;
   document_sha256: string;
   lifecycle_status: LifecycleStatus;
   verification_status: VerificationStatus;
@@ -58,7 +58,46 @@ export interface InvoiceSummary {
   updated_at: string;
 }
 
+export interface MatchedInvoice {
+  id: string;
+  vendor_name: string | null;
+  invoice_number: string | null;
+  invoice_date: string | null;
+  currency: string | null;
+  subtotal: string | null;
+  tax_amount: string | null;
+  total_amount: string | null;
+  lifecycle_status: LifecycleStatus;
+}
+
+export interface DuplicateMatch {
+  id: string;
+  match_type: string;
+  reason_code: string;
+  candidate: MatchedInvoice | null;
+}
+
+export type LineItemInput = Omit<InvoiceLineItem, "id" | "invoice_id">;
+
+export interface InvoiceCorrection {
+  vendor_name?: string | null;
+  vendor_tax_id?: string | null;
+  invoice_number?: string | null;
+  invoice_date?: string | null;
+  due_date?: string | null;
+  currency?: string | null;
+  subtotal?: string | null;
+  tax_amount?: string | null;
+  total_amount?: string | null;
+  line_items?: LineItemInput[];
+  actor_email: string;
+  reason: string;
+}
+
 export interface InvoiceDetail extends InvoiceSummary {
+  vendor_tax_id: string | null;
+  has_document: boolean;
+  duplicate_matches: DuplicateMatch[];
   line_items: InvoiceLineItem[];
   reviews: InvoiceReview[];
   verification_reasons: VerificationReason[];

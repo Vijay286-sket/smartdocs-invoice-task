@@ -1,4 +1,5 @@
 import type {
+  InvoiceCorrection,
   InvoiceDetail,
   InvoiceIntake,
   InvoiceReview,
@@ -14,7 +15,12 @@ const API_BASE =
 async function handleJson<T>(res: Response): Promise<T> {
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: res.statusText }));
-    throw new Error(err.detail ?? "Request failed");
+    const detail = Array.isArray(err.detail)
+      ? err.detail
+          .map((d: { loc?: string[]; msg: string }) => `${d.loc?.slice(1).join(" ")}: ${d.msg}`)
+          .join("; ")
+      : err.detail;
+    throw new Error(detail ?? "Request failed");
   }
   return res.json() as Promise<T>;
 }
@@ -48,17 +54,13 @@ export async function fetchInvoiceDetail(
   return handleJson<InvoiceDetail>(res);
 }
 
+export function documentUrl(invoiceId: string): string {
+  return `${API_BASE}/api/v1/invoices/${invoiceId}/document`;
+}
+
 export async function updateInvoiceFields(
   invoiceId: string,
-  payload: {
-    invoice_number?: string;
-    currency?: string;
-    subtotal?: string;
-    tax_amount?: string;
-    total_amount?: string;
-    actor_email: string;
-    reason: string;
-  }
+  payload: InvoiceCorrection
 ): Promise<InvoiceDetail> {
   const res = await fetch(`${API_BASE}/api/v1/invoices/${invoiceId}`, {
     method: "PATCH",

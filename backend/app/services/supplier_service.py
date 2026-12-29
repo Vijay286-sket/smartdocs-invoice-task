@@ -1,13 +1,12 @@
 """Approved Supplier Master service with name normalization and audit logging."""
 
+import hashlib
+import hmac
 import re
-import uuid
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.models.audit_log import AuditLog
-from app.models.enums import SupplierStatus
 from app.models.supplier import Supplier
 
 
@@ -28,6 +27,19 @@ def normalize_supplier_name(name: str | None) -> str:
     return " ".join(normalized_tokens)
 
 
+def normalize_tax_id(tax_id: str | None) -> str:
+    """Compare tax IDs without spaces or punctuation: '12 345 678 901' == '12345678901'."""
+    return re.sub(r"[^A-Za-z0-9]", "", tax_id or "").upper()
+
+
+def bank_fingerprint(account: str | None, routing: str | None, key: str) -> str | None:
+    """Return a keyed hash of bank details so they can be compared without being stored."""
+    if not account:
+        return None
+    message = f"{account}|{routing or ''}".encode()
+    return hmac.new(key.encode(), message, hashlib.sha256).hexdigest()
+
+
 def match_supplier(
     db: Session,
     *,
@@ -46,10 +58,13 @@ def match_supplier(
         matched = db.scalar(
             select(Supplier).where(Supplier.supplier_code == supplier_code.strip())
         )
-    if matched is None and tax_id:
+    if matched is None and normalize_tax_id(tax_id):
         matched = db.scalar(
             select(Supplier).where(
-                func.upper(Supplier.tax_registration_number) == tax_id.strip().upper()
+                func.upper(
+                    func.regexp_replace(Supplier.tax_registration_number, "[^A-Za-z0-9]", "", "g")
+                )
+                == normalize_tax_id(tax_id)
             )
         )
     if matched is None and vendor_name:
@@ -73,7 +88,7 @@ def match_supplier(
     if (
         tax_id
         and matched.tax_registration_number
-        and tax_id.strip().upper() != matched.tax_registration_number.strip().upper()
+        and normalize_tax_id(tax_id) != normalize_tax_id(matched.tax_registration_number)
     ):
         mismatch = True
     if (
@@ -84,86 +99,3 @@ def match_supplier(
         mismatch = True
 
     return matched, mismatch
-
-
-def upsert_synthetic_supplier(
-    db: Session,
-    *,
-    supplier_code: str,
-    legal_name: str,
-    status: SupplierStatus,
-    tax_registration_number: str | None = None,
-    email: str | None = None,
-    address: str | None = None,
-    currency: str | None = None,
-    reason: str = "Seeded synthetic supplier master record",
-) -> Supplier:
-    """Create or update a supplier master record with an audit trail."""
-    existing = db.scalar(
-        select(Supplier).where(Supplier.supplier_code == supplier_code)
-    )
-    norm = normalize_supplier_name(legal_name)
-
-    if existing is None:
-        supplier = Supplier(
-            supplier_code=supplier_code,
-            legal_name=legal_name,
-            normalized_name=norm,
-            tax_registration_number=tax_registration_number,
-            email=email,
-            address=address,
-            currency=currency,
-            status=status,
-        )
-        db.add(supplier)
-        db.flush()
-        db.add(
-            AuditLog(
-                entity_type="supplier",
-                entity_id=supplier.id,
-                action="SUPPLIER_CREATED",
-                after_data={
-                    "supplier_code": supplier_code,
-                    "legal_name": legal_name,
-                    "status": status.value,
-                },
-                reason=reason,
-            )
-        )
-        return supplier
-
-    before_status = existing.status.value
-    existing.legal_name = legal_name
-    existing.normalized_name = norm
-    existing.tax_registration_number = tax_registration_number
-    existing.email = email
-    existing.address = address
-    existing.currency = currency
-    existing.status = status
-    db.flush()
-    db.add(
-        AuditLog(
-            entity_type="supplier",
-            entity_id=existing.id,
-            action="SUPPLIER_UPDATED",
-            before_data={"status": before_status},
-            after_data={"status": status.value},
-            reason=reason,
-        )
-    )
-    return existing
-
-
-def seed_northstar_supplier(db: Session) -> Supplier:
-    """Idempotently seed the synthetic Northstar Office Supplies Ltd. master record."""
-    return upsert_synthetic_supplier(
-        db,
-        supplier_code="SUP-TEST-001",
-        legal_name="Northstar Office Supplies Ltd.",
-        status=SupplierStatus.APPROVED,
-        tax_registration_number="29ABCDE1234F1Z5",
-        email="billing@example.test",
-        address="Unit 14, Industrial Estate, Mysuru, Karnataka 570016",
-        currency="INR",
-        reason="Seeded synthetic Northstar Office Supplies Ltd. test supplier",
-    )
