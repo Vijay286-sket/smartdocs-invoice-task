@@ -63,8 +63,9 @@ Tests run against the configured database using savepoint-isolated transactions 
 ## Assumptions & Known Limitations
 
 - **Hybrid PDF Extraction (PyMuPDF + OpenOCRv2):**
-  - **Digital PDFs (Primary Path):** Pages with sufficient selectable text (`MIN_NATIVE_TEXT_CHARS=20`) are extracted directly with PyMuPDF (`extraction_method="pymupdf"`) without invoking OCR.
+  - **Digital PDFs (Primary Path):** Pages with sufficient selectable text (`MIN_NATIVE_TEXT_CHARS=30`) are extracted with PyMuPDF (`extraction_method="pymupdf"`) with `pdfplumber` secondary table/layout extraction, without invoking OCR.
   - **Scanned / Image-Only PDFs (OCR Fallback):** Pages without sufficient native text are rendered to RGB (`OCR_DPI=200`) and processed via `openocr-python==0.2.0` (`OpenOCRv2` using the ONNX Runtime CPU backend: `backend="onnx"`, `use_gpu=False`, `reading_order="layout"`). Mixed documents produce `extraction_method="hybrid"`.
+  - **Approved Supplier Master:** Suppliers are stored separately in `suppliers` (`APPROVED`, `PENDING`, `BLOCKED`) and matched by `supplier_code`, `tax_registration_number`, or normalized `legal_name`. An `APPROVED` supplier never auto-approves an invoice, and invoices never auto-create or auto-approve supplier records.
   - **First-Run Model Download:** `OpenOCRv2` is initialized lazily on the first scanned page and reused across requests. On first OCR run, `openocr-python` downloads its ONNX detection and recognition weights into the local HuggingFace/ModelScope cache; subsequent runs work offline from cache.
   - **OCR Installation:** `pip install openocr-python==0.2.0` (no PyTorch or GPU drivers required).
   - **Configurable Limits:** `OCR_ENABLED`, `OCR_MAX_PAGES` (default `20`), `OCR_DPI` (default `200`), and `OCR_TIMEOUT_SECONDS` (default `30.0`).

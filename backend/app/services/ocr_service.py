@@ -1,7 +1,7 @@
 """Lazy OpenOCRv2 adapter service for scanned PDF pages and images."""
 
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 import numpy as np
@@ -15,6 +15,7 @@ class OcrPageResult:
     success: bool
     text: str
     confidence: float | None = None
+    regions: list[dict[str, Any]] = field(default_factory=list)
     error_code: str | None = None
     error_message: str | None = None
 
@@ -121,10 +122,12 @@ def extract_text_from_rgb_image(
         )
 
     joined = "\n".join(str(line).strip() for line in lines if str(line).strip())
-    confidence = _extract_confidence(regions) if isinstance(regions, list) else None
+    valid_regions = regions if isinstance(regions, list) else []
+    confidence = _extract_confidence(valid_regions)
 
     return OcrPageResult(
         success=True,
         text=joined,
         confidence=confidence,
+        regions=valid_regions,
     )

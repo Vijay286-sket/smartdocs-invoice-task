@@ -2,7 +2,7 @@
 
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import Enum as SAEnum, String
+from sqlalchemy import Enum as SAEnum, String, Text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -14,11 +14,16 @@ if TYPE_CHECKING:
 
 
 class Supplier(UUIDPrimaryKeyMixin, TimestampMixin, Base):
-    """City council vendor/supplier master record."""
+    """Approved Supplier Master record (separate from invoice records)."""
 
     __tablename__ = "suppliers"
 
     legal_name: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
+    normalized_name: Mapped[str | None] = mapped_column(
+        String(255),
+        nullable=True,
+        index=True,
+    )
     tax_registration_number: Mapped[str | None] = mapped_column(
         String(64),
         nullable=True,
@@ -30,6 +35,9 @@ class Supplier(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         nullable=False,
         index=True,
     )
+    email: Mapped[str | None] = mapped_column(String(320), nullable=True)
+    address: Mapped[str | None] = mapped_column(Text, nullable=True)
+    currency: Mapped[str | None] = mapped_column(String(3), nullable=True)
     # Protected banking metadata: must store envelope-encrypted / tokenized values
     # rather than raw plaintext bank details, must never be used as supplier
     # identity, and must never be exposed in standard API responses or logs.

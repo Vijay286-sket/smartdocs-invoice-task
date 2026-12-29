@@ -41,6 +41,7 @@ def verify_invoice_data(
     data: ExtractedInvoiceData,
     *,
     supplier: Supplier | None = None,
+    supplier_identity_mismatch: bool = False,
     is_exact_duplicate: bool = False,
 ) -> VerificationResult:
     """Run deterministic verification checks and return status + reason codes."""
@@ -118,6 +119,7 @@ def verify_invoice_data(
 
     if data.line_items:
         line_sum = Decimal("0.00")
+        line_tax_sum = Decimal("0.00")
         for idx, item in enumerate(data.line_items, start=1):
             expected_line = item.quantity * item.unit_price + item.tax_amount
             if abs(expected_line - item.line_total) > _TOLERANCE:
@@ -133,8 +135,23 @@ def verify_invoice_data(
                     )
                 )
             line_sum += item.line_total
+            line_tax_sum += item.tax_amount
 
-        if data.total_amount is not None and abs(line_sum - data.total_amount) > _TOLERANCE:
+        # When line items are tax-exclusive (invoice-level CGST/SGST), line_sum matches subtotal;
+        # when line items include tax, line_sum matches total_amount.
+        if line_tax_sum == Decimal("0.00") and data.subtotal is not None:
+            if abs(line_sum - data.subtotal) > _TOLERANCE:
+                reasons.append(
+                    VerificationReason(
+                        code="ERR_TOTAL_MISMATCH",
+                        severity="error",
+                        message=(
+                            f"Sum of pre-tax line items ({line_sum}) does not match "
+                            f"subtotal ({data.subtotal})."
+                        ),
+                    )
+                )
+        elif data.total_amount is not None and abs(line_sum - data.total_amount) > _TOLERANCE:
             reasons.append(
                 VerificationReason(
                     code="ERR_TOTAL_MISMATCH",
@@ -167,12 +184,27 @@ def verify_invoice_data(
                 message=f"Supplier '{supplier.legal_name}' status is '{supplier.status.value}'.",
             )
         )
-    elif supplier.status == SupplierStatus.ON_HOLD:
+    elif supplier.status in {SupplierStatus.ON_HOLD, SupplierStatus.PENDING}:
         reasons.append(
             VerificationReason(
-                code="SUPPLIER_ON_HOLD",
+                code="REV_SUPPLIER_PENDING",
                 severity="warning",
-                message=f"Supplier '{supplier.legal_name}' is currently on hold.",
+                message=(
+                    f"Supplier '{supplier.legal_name}' has status "
+                    f"'{supplier.status.value}' and requires review."
+                ),
+            )
+        )
+
+    if supplier is not None and supplier_identity_mismatch:
+        reasons.append(
+            VerificationReason(
+                code="REV_SUPPLIER_MISMATCH",
+                severity="warning",
+                message=(
+                    "Extracted supplier name or tax ID does not fully match "
+                    f"master record '{supplier.legal_name}'."
+                ),
             )
         )
 

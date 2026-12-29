@@ -14,6 +14,8 @@ class UserRole(str, Enum):
 class SupplierStatus(str, Enum):
     """Operational status of a supplier."""
 
+    APPROVED = "approved"
+    PENDING = "pending"
     ACTIVE = "active"
     ON_HOLD = "on_hold"
     INACTIVE = "inactive"

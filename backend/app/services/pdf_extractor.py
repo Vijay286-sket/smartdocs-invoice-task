@@ -12,6 +12,8 @@ from app.services.ocr_service import (
     extract_text_from_rgb_image,
     render_pdf_page_to_rgb,
 )
+from app.services.pdfplumber_extractor import extract_with_pdfplumber
+from app.services.pymupdf_extractor import _reconstruct_tables_from_words
 
 
 class PDFValidationError(ValueError):
@@ -31,6 +33,7 @@ class PdfExtractionResult:
     pages_ocr: int = 0
     ocr_failures: int = 0
     ocr_confidence: float | None = None
+    tables: list[list[list[str]]] = field(default_factory=list)
     extraction_warnings: list[str] = field(default_factory=list)
     error_code: str | None = None
     error_message: str | None = None
@@ -104,6 +107,9 @@ def extract_pdf_text(
         pages_ocr = 0
         ocr_failures = 0
         ocr_elapsed = 0.0
+        collected_tables: list[list[list[str]]] = []
+
+        plumber_out = extract_with_pdfplumber(content)
 
         for idx, page in enumerate(doc):
             native_text = page.get_text("text") or ""
@@ -113,6 +119,16 @@ def extract_pdf_text(
             if _has_usable_native_text(native_text, min_native_chars):
                 pages_text.append(native_text.strip())
                 pages_native += 1
+                plumber_page = (
+                    plumber_out.pages[idx]
+                    if plumber_out.success and idx < len(plumber_out.pages)
+                    else None
+                )
+                if plumber_page and plumber_page.tables:
+                    collected_tables.extend(plumber_page.tables)
+                else:
+                    raw_words = page.get_text("words") or []
+                    collected_tables.extend(_reconstruct_tables_from_words(raw_words))
                 continue
 
             if not ocr_enabled:
@@ -213,6 +229,7 @@ def extract_pdf_text(
             pages_ocr=pages_ocr,
             ocr_failures=ocr_failures,
             ocr_confidence=mean_conf,
+            tables=collected_tables,
             extraction_warnings=warnings,
         )
     finally:

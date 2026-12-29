@@ -43,6 +43,7 @@ from app.services.pdf_extractor import (
     save_upload_file,
     validate_and_hash_pdf,
 )
+from app.services.supplier_service import match_supplier
 from app.services.verification import (
     compute_line_items_signature,
     normalize_invoice_number,
@@ -50,31 +51,16 @@ from app.services.verification import (
 )
 
 
-def _resolve_supplier(db: Session, extracted: ExtractedInvoiceData) -> Supplier | None:
-    """Resolve an existing supplier by code, tax ID, or legal name (never bank details)."""
-    if extracted.supplier_code:
-        supplier = db.scalar(
-            select(Supplier).where(Supplier.supplier_code == extracted.supplier_code)
-        )
-        if supplier:
-            return supplier
-    if extracted.vendor_tax_id:
-        supplier = db.scalar(
-            select(Supplier).where(
-                Supplier.tax_registration_number == extracted.vendor_tax_id
-            )
-        )
-        if supplier:
-            return supplier
-    if extracted.vendor_name:
-        supplier = db.scalar(
-            select(Supplier).where(
-                func.lower(Supplier.legal_name) == extracted.vendor_name.strip().lower()
-            )
-        )
-        if supplier:
-            return supplier
-    return None
+def _resolve_supplier(
+    db: Session, extracted: ExtractedInvoiceData
+) -> tuple[Supplier | None, bool]:
+    """Resolve an existing supplier via the Approved Supplier Master (never bank details)."""
+    return match_supplier(
+        db,
+        supplier_code=extracted.supplier_code,
+        tax_id=extracted.vendor_tax_id,
+        vendor_name=extracted.vendor_name,
+    )
 
 
 def _compute_supplier_cluster_key(
@@ -351,9 +337,18 @@ def process_invoice_upload(
         )
 
     # 3. Deterministic structured parsing & verification
-    extracted = parse_invoice_text(extraction.text, layout_hash=extraction.layout_hash)
-    supplier = _resolve_supplier(db, extracted)
-    verification = verify_invoice_data(extracted, supplier=supplier, is_exact_duplicate=False)
+    extracted = parse_invoice_text(
+        extraction.text,
+        layout_hash=extraction.layout_hash,
+        tables=extraction.tables,
+    )
+    supplier, supplier_mismatch = _resolve_supplier(db, extracted)
+    verification = verify_invoice_data(
+        extracted,
+        supplier=supplier,
+        supplier_identity_mismatch=supplier_mismatch,
+        is_exact_duplicate=False,
+    )
 
     inv_number = extracted.invoice_number or "MISSING"
     norm_number = normalize_invoice_number(extracted.invoice_number) or "MISSING"
