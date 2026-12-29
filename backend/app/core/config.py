@@ -1,10 +1,12 @@
 """Application configuration loaded from environment variables."""
 
+import json
 from functools import lru_cache
 from pathlib import Path
+from typing import Annotated
 
 from pydantic import field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 _ROOT_DIR = Path(__file__).resolve().parents[3]
 _BACKEND_DIR = Path(__file__).resolve().parents[2]
@@ -22,10 +24,34 @@ class Settings(BaseSettings):
     ENVIRONMENT: str = "development"
     DEBUG: bool = False
     API_PREFIX: str = "/api/v1"
-    CORS_ORIGINS: list[str] = [
+    CORS_ORIGINS: Annotated[list[str], NoDecode] = [
         "http://localhost:5173",
         "http://127.0.0.1:5173",
     ]
+
+    @field_validator("CORS_ORIGINS", mode="before")
+    @classmethod
+    def _parse_cors_origins(cls, value: str | list[str]) -> list[str]:
+        """Accept either a JSON array string or comma-separated origin URLs."""
+        if isinstance(value, list):
+            return [str(v).strip().rstrip("/") for v in value if str(v).strip()]
+        if isinstance(value, str):
+            raw = value.strip()
+            if not raw:
+                return []
+            if raw.startswith("["):
+                try:
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, list):
+                        return [str(v).strip().rstrip("/") for v in parsed if str(v).strip()]
+                except json.JSONDecodeError:
+                    pass
+            return [
+                part.strip().strip('"').strip("'").rstrip("/")
+                for part in raw.strip("[]").split(",")
+                if part.strip().strip('"').strip("'")
+            ]
+        return ["http://localhost:5173", "http://127.0.0.1:5173"]
     UPLOAD_DIR: Path = _BACKEND_DIR / "uploads"
     MAX_UPLOAD_BYTES: int = 10 * 1024 * 1024  # 10 MB
     OCR_ENABLED: bool = True
