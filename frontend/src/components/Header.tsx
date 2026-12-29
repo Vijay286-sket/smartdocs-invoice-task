@@ -1,11 +1,13 @@
-import { Bell, Menu, Search } from "lucide-react";
+import { Bell, Menu, PanelLeftClose, PanelLeftOpen, Search } from "lucide-react";
 
 interface HeaderProps {
   title: string;
   searchQuery: string;
   attentionCount: number;
+  sidebarCollapsed: boolean;
   onSearchChange: (q: string) => void;
   onOpenMenu: () => void;
+  onToggleSidebar: () => void;
   onOpenAttention: () => void;
 }
 
@@ -13,8 +15,10 @@ export function Header({
   title,
   searchQuery,
   attentionCount,
+  sidebarCollapsed,
   onSearchChange,
   onOpenMenu,
+  onToggleSidebar,
   onOpenAttention,
 }: HeaderProps) {
   return (
@@ -27,6 +31,19 @@ export function Header({
           aria-label="Open navigation"
         >
           <Menu size={18} />
+        </button>
+        <button
+          type="button"
+          className="icon-btn desktop-only"
+          onClick={onToggleSidebar}
+          title={sidebarCollapsed ? "Show sidebar" : "Hide sidebar"}
+          aria-label={sidebarCollapsed ? "Show sidebar" : "Hide sidebar"}
+        >
+          {sidebarCollapsed ? (
+            <PanelLeftOpen size={18} />
+          ) : (
+            <PanelLeftClose size={18} />
+          )}
         </button>
         <h1 className="page-title">{title}</h1>
       </div>

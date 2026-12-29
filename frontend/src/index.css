@@ -173,6 +173,16 @@ body {
   display: flex;
   flex-direction: column;
   min-width: 0;
+  transition: margin-left 0.2s ease, width 0.2s ease;
+}
+
+.layout-root.sidebar-collapsed .sidebar {
+  transform: translateX(-100%);
+}
+
+.layout-root.sidebar-collapsed .main-wrapper {
+  margin-left: 0;
+  width: 100%;
 }
 
 .top-header {
@@ -755,6 +765,10 @@ body {
   display: none;
 }
 
+.desktop-only {
+  display: inline-grid;
+}
+
 .sidebar-backdrop {
   display: none;
 }
@@ -772,6 +786,9 @@ body {
 @media (max-width: 768px) {
   .mobile-only {
     display: inline-grid;
+  }
+  .desktop-only {
+    display: none;
   }
   .sidebar {
     transform: translateX(-100%);

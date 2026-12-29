@@ -34,6 +34,7 @@ const SECTION_TITLES: Record<NavSection, string> = {
 export function App() {
   const [activeSection, setActiveSection] = useState<NavSection>("overview");
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
 
   const [invoices, setInvoices] = useState<InvoiceSummary[]>([]);
@@ -198,7 +199,7 @@ export function App() {
     (activeSection === "invoices" || activeSection === "needs_review");
 
   return (
-    <div className="layout-root">
+    <div className={`layout-root ${sidebarCollapsed ? "sidebar-collapsed" : ""}`}>
       <Sidebar
         activeSection={activeSection}
         needsReviewCount={attentionCount}
@@ -216,8 +217,10 @@ export function App() {
           title={SECTION_TITLES[activeSection]}
           searchQuery={searchQuery}
           attentionCount={attentionCount}
+          sidebarCollapsed={sidebarCollapsed}
           onSearchChange={setSearchQuery}
           onOpenMenu={() => setMobileMenuOpen(true)}
+          onToggleSidebar={() => setSidebarCollapsed((c) => !c)}
           onOpenAttention={() => setActiveSection("needs_review")}
         />
 
