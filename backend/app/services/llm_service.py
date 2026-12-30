@@ -10,6 +10,7 @@ import logging
 import re
 from decimal import Decimal, InvalidOperation
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 from pydantic import ValidationError
@@ -118,6 +119,16 @@ def _grounded(raw: dict[str, Any], text: str) -> dict[str, Any]:
     return result
 
 
+def _provider_name(base_url: str | None) -> str | None:
+    """Return a safe display name for the configured LLM provider."""
+    if not base_url:
+        return None
+    lowered = base_url.casefold()
+    if "generativelanguage.googleapis.com" in lowered:
+        return "Google Gemini"
+    return urlparse(base_url).hostname or "OpenAI-compatible"
+
+
 def apply_llm_second_reader(
     data: ExtractedInvoiceData, text: str, settings: Settings
 ) -> dict[str, Any]:
@@ -125,6 +136,7 @@ def apply_llm_second_reader(
     if not (settings.LLM_API_KEY and settings.LLM_BASE_URL and settings.LLM_MODEL):
         return {"ai_status": "off"}
 
+    provider = _provider_name(settings.LLM_BASE_URL)
     safe_text = redact_bank_lines(text)
     raw = None
     for _attempt in range(2):
@@ -134,7 +146,11 @@ def apply_llm_second_reader(
         except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as exc:
             logger.warning("LLM second reader failed: %s", type(exc).__name__)
     if raw is None:
-        return {"ai_status": "failed"}
+        return {
+            "ai_status": "failed",
+            "ai_provider": provider,
+            "ai_model": settings.LLM_MODEL,
+        }
 
     filled: list[str] = []
     disputed: dict[str, str] = {}
@@ -145,4 +161,10 @@ def apply_llm_second_reader(
             filled.append(name)
         elif name in ("invoice_number", "invoice_date", *_AMOUNT_FIELDS) and current != value:
             disputed[name] = str(value)
-    return {"ai_status": "used", "ai_filled": filled, "ai_disputed": disputed}
+    return {
+        "ai_status": "used",
+        "ai_provider": provider,
+        "ai_model": settings.LLM_MODEL,
+        "ai_filled": filled,
+        "ai_disputed": disputed,
+    }

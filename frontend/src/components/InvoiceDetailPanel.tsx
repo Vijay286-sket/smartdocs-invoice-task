@@ -9,6 +9,7 @@ import type {
   ReviewDecision,
 } from "../types";
 import { LifecycleBadge, VerificationBadge } from "./StatusBadge";
+import { AISecondReaderPanel } from "./AISecondReaderPanel";
 import { VerificationOutcomeCard } from "./VerificationOutcomeCard";
 
 type DetailTab = "findings" | "line_items" | "correct" | "review";
@@ -254,13 +255,16 @@ export function InvoiceDetailPanel({
 
       {/* B. Verification Findings */}
       {activeTab === "findings" && (
-        <VerificationOutcomeCard
-          verificationStatus={invoice.verification_status}
-          reasons={invoice.verification_reasons}
-          invoice={invoice}
-          onGoToCorrection={editable ? () => setActiveTab("correct") : undefined}
-          onGoToReview={reviewable ? () => setActiveTab("review") : undefined}
-        />
+        <>
+          <VerificationOutcomeCard
+            verificationStatus={invoice.verification_status}
+            reasons={invoice.verification_reasons}
+            invoice={invoice}
+            onGoToCorrection={editable ? () => setActiveTab("correct") : undefined}
+            onGoToReview={reviewable ? () => setActiveTab("review") : undefined}
+          />
+          <AISecondReaderPanel meta={invoice.extraction_meta} />
+        </>
       )}
 
       {activeTab === "findings" && invoice.duplicate_matches.length > 0 && (

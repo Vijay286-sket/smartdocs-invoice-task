@@ -94,8 +94,19 @@ export interface InvoiceCorrection {
   reason: string;
 }
 
+export interface ExtractionMeta {
+  extraction_method?: string;
+  ai_status?: "off" | "used" | "failed";
+  ai_provider?: string | null;
+  ai_model?: string | null;
+  ai_filled?: string[];
+  ai_disputed?: Record<string, string>;
+  [key: string]: unknown;
+}
+
 export interface InvoiceDetail extends InvoiceSummary {
   vendor_tax_id: string | null;
+  extraction_meta?: ExtractionMeta;
   has_document: boolean;
   duplicate_matches: DuplicateMatch[];
   line_items: InvoiceLineItem[];
